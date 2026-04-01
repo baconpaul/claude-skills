@@ -1,6 +1,6 @@
 ---
 name: sst-voicemanager
-description: Reference for the sst-voicemanager library. Covers voice lifecycle, data structures, play modes (poly/mono/legato/piano), voice stealing, polyphony groups, continuation data, MPE, MIDI routing, and the test infrastructure. Use before making any changes to this library.
+description: Reference for the sst-voicemanager library. Covers voice lifecycle, data structures, play modes (poly/mono/legato/piano), voice stealing, mono priority, polyphony groups, continuation data, MPE, MIDI routing, and the test infrastructure. Use before making any changes to this library.
 user-invocable: true
 trigger: |
   Use when the user wants to modify, extend, or debug sst-voicemanager code,
@@ -15,7 +15,7 @@ trigger: |
 **Build command:** `ninja -C cmake-build-debug sst-voicemanager-test`
 **Run tests:** `./cmake-build-debug/sst-voicemanager-test`
 **Test framework:** Catch2 (amalgamated, in `tests/libs/catch2/`)
-**71 test cases, 3706 assertions — all pass.**
+**99 test cases, 4228 assertions — all pass.**
 
 ---
 
@@ -30,26 +30,31 @@ trigger: |
 ```
 include/sst/voicemanager/
 ├── voicemanager.h              — Public API, enums, template declaration
-├── voicemanager_impl.h         — Full implementation (~1400 lines, included at bottom of .h)
+├── voicemanager_impl.h         — Full implementation (~1450 lines, included at bottom of .h)
 ├── voicemanager_constraints.h  — Concept/static_assert checks for Responder interface
 └── midi1_to_voicemanager.h     — Thin MIDI-1 byte-stream dispatcher (applyMidi1Message)
 
 tests/
 ├── test_player.h               — TestPlayer<N, doLog> mock synth + all test macros
 ├── basic.cpp                   — Instantiation smoke tests
-├── basic_poly.cpp              — Poly note on/off, sustain, allNotesOff, allSoundsOff
+├── basic_poly.cpp              — Poly note on/off, sustain, allNotesOff, allSoundsOff,
+│                                  heldMIDIKeyByChannel state verification
 ├── mono_playback.cpp           — MONO_NOTES retrigger modes, duophonic, sustain
-├── legato_playback.cpp         — MONO_LEGATO move/retrigger, release priority
+├── legato_playback.cpp         — MONO_LEGATO move/retrigger, all release priorities
 ├── piano_mode.cpp              — PIANO repeated-key mode, sustain interaction
 ├── stealing_priorities.cpp     — OLDEST/HIGHEST/LOWEST stealing within a group
 ├── stealing_maxvoice.cpp       — Physical pool limit (Cfg::maxVoiceCount) exhaustion
 ├── stealing_groups.cpp         — Multi-group limits, group independence, delayed termination
-├── mpe_tests.cpp               — MPE dialect: per-channel bend/pressure/timbre routing
+├── priority_mono.cpp           — MonoPriorityMode: LATEST/HIGHEST/LOWEST win conditions
+│                                  for MONO_LEGATO and MONO_NOTES, sustain interaction
+├── mpe_tests.cpp               — MPE dialect: per-channel bend/pressure/timbre routing,
+│                                  global channel behaviour, mpeTimbreCC constant
 ├── routing_params.cpp          — Note expressions, poly/mono param modulation, poly AT
 ├── midi1_to_vm.cpp             — applyMidi1Message byte-level dispatcher
 ├── note_ids.cpp                — Note ID stack in poly and mono modes
 ├── voice_ids.cpp               — Voice ID persistence across legato/piano/mono retrigger
-└── continuation_data.cpp       — HasVoiceContinuationData<Cfg> paths (ContTestPlayer + 7 tests)
+├── continuation_data.cpp       — HasVoiceContinuationData<Cfg> paths (ContTestPlayer + tests)
+└── multi_port.cpp              — Port isolation, sustain per-port, mono cross-port moves
 ```
 
 ---
@@ -91,22 +96,23 @@ void allSoundsOffMatching(std::function<bool(voice_t*)>);  // selective terminat
 void setPlaymode(uint64_t groupId, PlayMode pm, uint64_t features = 0);
 void setPolyphonyGroupVoiceLimit(uint64_t groupId, int32_t limit);
 void setStealingPriorityMode(uint64_t groupId, StealingPriorityMode pm);
+void setMonoPriorityMode(uint64_t groupId, MonoPriorityMode pm);
 void guaranteeGroup(uint64_t groupId);  // ensure group exists with defaults
 ```
 
 ### Voice counting
 ```cpp
 size_t getVoiceCount() const;        // total (gated + releasing)
-size_t getGatedVoiceCount() const;   // gated only
+size_t getGatedVoiceCount() const;   // gated only; NOTE: sustain-held voices are still gated=true
 ```
 
 ### Public data members
 ```cpp
-MIDI1Dialect dialect;           // MIDI1 (default) or MIDI1_MPE
-RepeatedKeyMode repeatedKeyMode; // MULTI_VOICE (default) or PIANO
-int8_t mpeGlobalChannel{0};     // MPE global/master channel
-int8_t mpeTimbreCC{74};         // MPE timbre CC number
-std::array<std::array<bool,16>, 128> heldMIDIKeyByChannel; // channel × key held state
+MIDI1Dialect dialect;                    // MIDI1 (default) or MIDI1_MPE
+RepeatedKeyMode repeatedKeyMode;         // MULTI_VOICE (default) or PIANO
+int8_t mpeGlobalChannel{0};             // MPE global/master channel
+static constexpr int8_t mpeTimbreCC{74}; // MPE timbre CC (constant, not settable)
+std::array<std::array<bool, 128>, 16> heldMIDIKeyByChannel; // [channel][key] held state
 ```
 
 ---
@@ -131,6 +137,8 @@ std::array<std::array<bool,16>, 128> heldMIDIKeyByChannel; // channel × key hel
 | `NATURAL_LEGATO` | `MONO_LEGATO \| ON_RELEASE_TO_LATEST` |
 
 ### StealingPriorityMode
+Controls which voice is evicted in **poly mode** when the group or pool limit is hit.
+
 | Value | Steals |
 |-------|--------|
 | `OLDEST` | Lowest `voiceCounter` (chronological) — default |
@@ -138,6 +146,17 @@ std::array<std::array<bool,16>, 128> heldMIDIKeyByChannel; // channel × key hel
 | `LOWEST` | Lowest MIDI key number |
 
 Stealing always prefers **ungated (releasing)** voices before gated ones, regardless of priority mode.
+
+### MonoPriorityMode
+Controls which note **wins** in **MONO_NOTES / MONO_LEGATO** when a new note-on arrives while a voice is already playing. Separate from StealingPriorityMode.
+
+| Value | Wins when |
+|-------|-----------|
+| `LATEST` | Always — new note always takes over (default) |
+| `HIGHEST` | New key is strictly higher than the current voice's key |
+| `LOWEST` | New key is strictly lower than the current voice's key |
+
+When a new note does not win, it is **still tracked in held-key state** so that `ON_RELEASE_TO_*` logic moves the voice correctly when the current note is released. No new voice is created and `discardHostVoice(noteid)` is called.
 
 ### MIDI1Dialect
 | Value | Meaning |
@@ -162,12 +181,14 @@ size_t noteIdStackPos;
 int64_t voiceCounter;    // monotonic creation order (used for OLDEST stealing)
 int64_t transactionId;   // all voices from one processNoteOnEvent share this
 
-bool gated;              // key is currently physically held
+bool gated;              // key is currently physically held (also true when gatedDueToSustain)
 bool gatedDueToSustain;  // held only because sustain pedal is down
 
 uint64_t polyGroup;
 typename Cfg::voice_t* activeVoiceCookie;  // nullptr = slot is free
 ```
+
+**Important:** `gated` remains `true` while the sustain pedal holds a voice. `getGatedVoiceCount()` counts these. A voice is fully ungated only after the sustain pedal releases it.
 
 ### IndividualKeyState (per port × channel × key × polyGroup)
 ```cpp
@@ -180,7 +201,8 @@ Stored in `keyStateByPort: unordered_map<port, array<array<unordered_map<groupId
 ### Per-group state maps (keyed by `uint64_t groupId`)
 - `polyLimits` — voice limit (default: `maxVoiceCount`)
 - `usedVoices` — current count
-- `stealingPriorityMode`
+- `stealingPriorityMode` — default `OLDEST`
+- `monoPriorityMode` — default `LATEST`
 - `playMode`
 - `playModeFeatures`
 
@@ -193,9 +215,11 @@ Stored in `keyStateByPort: unordered_map<port, array<array<unordered_map<groupId
 2. **PIANO mode check**: if key was held but ungated (sustain-held), retrigger via `retriggerVoiceWithNewNoteID()` instead of creating new voice
 3. Call `responder.beginVoiceCreationTransaction(voiceBeginWorkingBuffer, ...)` → synth sets `polyphonyGroup` for each voice slot; returns voice count N
 4. For each poly group in the transaction:
-   - If group is `MONO_NOTES` and a voice already exists → set instruction to `SKIP`, call `responder.moveVoice()` or `moveAndRetriggerVoice()`
+   - If group is `MONO_NOTES` and a voice already exists → check `MonoPriorityMode`:
+     - If new note wins: LEGATO calls `moveVoice()` / `moveAndRetriggerVoice()`; RETRIGGER terminates old voice
+     - If new note does not win: set instruction to `SKIP`, call `discardHostVoice(noteid)`, key state is still recorded
    - Else calculate free slots: `min(groupLimit - groupUsed, maxVoiceCount - totalUsed)`
-   - Steal as needed (see stealing below)
+   - Steal as needed using `StealingPriorityMode` (see stealing below)
 5. Call `responder.initializeMultipleVoices(N, instructionBuffer, initBuffer, ...)` → synth creates voices, populates `initBuffer[i].voice`
 6. For each created voice, populate a VoiceInfo slot; push noteId onto stack
 7. Replay cached pitch bend and CC values to new voice
@@ -206,14 +230,16 @@ Stored in `keyStateByPort: unordered_map<port, array<array<unordered_map<groupId
 1. Set `heldMIDIKeyByChannel[channel][key] = false`
 2. For each matching VoiceInfo:
    - **MONO_NOTES group**: check `anyKeyHeldFor()` for other held keys
-     - If other key held and LEGATO: `moveVoice()` or `moveAndRetriggerVoice()`
-     - If other key held and RETRIGGER: terminate this voice, create new voice for held key
-     - If sustain on: mark `gatedDueToSustain = true`
-     - Else: release or terminate
+     - If other key held and LEGATO: add to `retriggerGroups`, continue to `doMonoRetrigger`
+     - If other key held and RETRIGGER (with sustain): terminate voice, add to `retriggerGroups`
+     - If other key held and RETRIGGER (no sustain): terminate voice, add to `retriggerGroups`
+     - If sustain on and no other key: mark `gatedDueToSustain = true` (gated stays true)
+     - Else: `releaseVoice()`
    - **POLY_VOICES group**: if sustain on → `gatedDueToSustain = true`; else `releaseVoice()`
 3. Remove key from `keyStateByPort`
+4. Call `doMonoRetrigger()` for any groups in `retriggerGroups`
 
-### Voice stealing
+### Voice stealing (poly mode)
 Located in `findNextStealableVoiceInfo()` + stealing loop in `processNoteOnEvent()`.
 - `voicesToSteal = max(0, voicesNeeded - freeSlots)` where freeSlots considers both group limit and physical pool
 - Preference: **ungated** voices before **gated** ones
@@ -225,7 +251,7 @@ Located in `findNextStealableVoiceInfo()` + stealing loop in `processNoteOnEvent
 1. Scan `keyStateByPort` for other held keys in the same group
 2. Select best key per `ON_RELEASE_TO_LATEST / HIGHEST / LOWEST`
 3. If LEGATO:
-   - If currently gated: `moveVoice()` (no new voice)
+   - If currently gated or gatedDueToSustain: `moveVoice()` (no new voice)
    - If currently releasing: `moveAndRetriggerVoice()` (re-gates the releasing voice)
 4. If RETRIGGER:
    - `terminateVoice()` on current
@@ -307,6 +333,7 @@ Key behaviours:
 ```cpp
 REQUIRE_NO_VOICES
 REQUIRE_VOICE_COUNTS(total, gated)
+REQUIRE_VOICE_MATCH(count, predicate)   // e.g. REQUIRE_VOICE_MATCH(1, v.key() == 60)
 REQUIRE_VOICE_MATCH_FN(count, lambda)
 ```
 
@@ -319,8 +346,8 @@ REQUIRE_VOICE_MATCH_FN(count, lambda)
 ## MPE Behaviour
 
 Set `vm.dialect = MIDI1Dialect::MIDI1_MPE`.
-- `mpeGlobalChannel` (default 0) is ignored for per-voice routing; notes on it are treated as standard MIDI-1 channel-wide events
-- Each note on channel N (N ≠ global) gets per-voice routing for: pitch bend, channel pressure, CC 74 (timbre, configurable via `mpeTimbreCC`)
+- `mpeGlobalChannel` (default 0) is treated as a standard MIDI-1 channel; notes on it use mono-responder routing, not per-voice MPE routing
+- Each note on channel N (N ≠ global) gets per-voice routing for: pitch bend, channel pressure, CC 74 (timbre; constant `mpeTimbreCC = 74`)
 - When a new gated voice exists on a channel, MPE messages route only to gated voices on that channel (not releasing voices)
 - Pitch bend and CC caching (`lastPBByChannel`, `midiCCCache`) is replayed to new voices on note-on
 
@@ -350,43 +377,32 @@ The `noteIdStack` (size 256) accumulates note IDs as keys are pressed in legato 
 
 ---
 
-## Test Coverage Assessment
+## Test Coverage
 
 ### Well-covered areas
 - Polyphonic note on/off, voice counting, sustain pedal (all variants)
-- MONO_NOTES retrigger with all three release priorities
-- MONO_LEGATO with move, retrigger-on-release, multi-voice, release priority
+- `heldMIDIKeyByChannel` state including spurious note-off and double note-on edges
+- MONO_NOTES retrigger with all three release priorities, sustain interaction
+- MONO_LEGATO with move, retrigger-on-release, all release priorities, sustain interaction
+- MonoPriorityMode (LATEST/HIGHEST/LOWEST) for both MONO_NOTES and MONO_LEGATO, including sustain
 - Duophonic (two independent mono groups)
 - Piano mode (retrigger vs multi-voice, sustain interaction)
 - Voice stealing: OLDEST/HIGHEST/LOWEST; multi-voice transaction cohesion; group limits; global pool limit
 - Delayed termination
-- MPE basic routing (bend, pressure, timbre per channel)
-- Parameter routing (note expression, poly AT, poly param mod)
-- Note ID stack in poly and mono modes
+- MPE routing (bend, pressure, timbre per channel, global channel, mpeTimbreCC constant)
+- Parameter routing (note expression, poly AT, poly param mod, mono param mod)
+- Note ID stack in poly and mono modes (including 128-key legato smoke test)
 - Voice ID persistence in legato, piano, mono modes
 - MIDI1 byte-stream dispatcher (applyMidi1Message)
-- Cross-channel sustain pedal (MIDI1 dialect)
+- Continuation data flow through mono stealing and doMonoRetrigger
+- Multi-port isolation: poly independence, sustain per-port, mono cross-port moves
 
-### Coverage gaps / candidates for new tests
+### Remaining coverage gaps
 
-1. **`allSoundsOffMatching` (predicate version)** — `allSoundsOff()` is tested but the predicate overload introduced in #35 has no test. Should verify it terminates only voices matching the predicate and leaves others alive.
+1. **`allSoundsOffMatching` (predicate version)** — `allSoundsOff()` is tested but the predicate overload has no test. Should verify it terminates only matching voices and leaves others alive.
 
-2. **Continuation data** — `HasVoiceContinuationData<Cfg>` path is compiled but completely untested. Need a TestPlayer variant that defines `continuationData_t` and `getContinuationData()`, then verify the data flows through mono stealing and `doMonoRetrigger`. This is the most significant gap given it was explicitly added as a feature.
+2. **CC / pitch bend replay on new voice creation** — The implementation replays cached `lastPBByChannel` and `midiCCCache` to newly created voices. No test verifies that a new note arriving after a CC/PB gets the correct initial state.
 
-3. **`setVoiceMonophonicParameterModulation`** — There is a `// TODO - test this` comment in test_player.h (line ~203). The handler exists but the test player doesn't store/verify the value. Routing works via `routeMonophonicParameterModulation()` but is never asserted.
+3. **Piano mode + voice stealing** — What happens when PIANO mode is active and the physical pool is full when a repeated key arrives? The retrigger path and stealing path may interact.
 
-4. **CC / pitch bend replay on new voice creation** — The implementation replays cached `lastPBByChannel` and `midiCCCache` to newly created voices. No test verifies that a new note arriving after a CC/PB gets the correct initial state.
-
-5. **MPE global channel behaviour** — Tests only use per-note channels (1 and 2). Notes on `mpeGlobalChannel` (default 0) should be routed as channel-wide MIDI-1 events. This code path isn't exercised.
-
-6. **Piano mode + voice stealing** — What happens when PIANO mode is active and the physical pool is full when a repeated key arrives? The retrigger path and the stealing path may interact.
-
-7. **Multi-port scenarios** — The `port` parameter participates in `keyStateByPort` and `matches()` wildcard logic, but all tests use port=0. Port isolation (two notes on same channel/key but different ports) is untested.
-
-8. **MONO_LEGATO + HIGHEST/LOWEST release priority** — `ON_RELEASE_TO_HIGHEST` and `ON_RELEASE_TO_LOWEST` are tested in retrigger (MONO_RETRIGGER) mode in `legato_playback.cpp`, but the combination `MONO_LEGATO | ON_RELEASE_TO_HIGHEST` (legato move to highest) is only partially covered.
-
-9. **`heldMIDIKeyByChannel` public state** — This field is set during note on/off but no test reads it back to verify correctness. Edge cases: note off for a key that was never pressed, or double note-on without note-off.
-
-10. **Note ID stack overflow** — The stack is fixed at 256 entries. Pressing 257 distinct keys in legato mono mode would overflow. No test verifies graceful handling (or that it doesn't happen in practice).
-
-11. **`mpeTimbreCC` customisation** — Tests use the default CC 74. The `mpeTimbreCC` field is public and changeable, but no test routes a non-74 CC and verifies it is treated as timbre.
+4. **Note ID stack overflow** — The stack is fixed at 256 entries. Pressing 257 distinct keys in legato mono mode would overflow. No test verifies graceful handling.
