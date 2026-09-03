@@ -9,10 +9,28 @@ trigger: |
 
 # sst-filters: Implementing a New Filter
 
-**Project root:** `/Users/paul/dev/music/sst/sst-filters`
-**Build dir:** `cmake-build-debug/` (CMake + Ninja, C++20, header-only library)
-**Build command:** `cmake --build cmake-build-debug --target sst-filters-tests`
-**Run tests:** `cmake-build-debug/tests/sst-filters-tests [filter-name]`
+**Repo:** `surge-synthesizer/sst-filters`. Header-only C++20; paths are relative to the
+repo root. `$B` is your CMake configure directory.
+
+```bash
+cmake --build $B --target sst-filters-tests
+$B/tests/sst-filters-tests [filter-name]
+```
+
+## Which kind of filter are you adding?
+
+Two different things live here, and the checklist below only covers the first.
+
+**A QuadFilterUnit model** — 4-wide SIMD, control-rate coefficients, driven through the
+`FilterType` / `FilterSubType` enums and exposed by the `filters++` object model. This is
+what most of the library is and what the rest of this document describes.
+
+**A standalone filter class** — a self-contained struct with its own `setCoeff` /
+`processBlock`, not wired into the enum dispatch at all. `LinkwitzRiley.h`,
+`ButterworthLPHP.h`, `FastTiltNoiseFilter.h`, `HalfRateFilter.h` and `BiquadFilter.h` are
+these. If the filter is a utility a host reaches for directly rather than a voice filter a
+user selects, write one of these instead: a header in `include/sst/filters/`, a test in
+`tests/`, and nothing else. No enum values, no dispatcher cases, no `filters++` model.
 
 ## Architecture in One Paragraph
 
@@ -86,7 +104,9 @@ Use `R[0]`..`R[N-1]` for your state variables. Keep a named enum for clarity.
 Create `include/sst/filters/MyFilter.h`. Canonical structure:
 
 ```cpp
-#pragma once
+#ifndef INCLUDE_SST_FILTERS_MYFILTER_H
+#define INCLUDE_SST_FILTERS_MYFILTER_H
+
 #include "QuadFilterUnit.h"
 #include "FilterCoefficientMaker.h"
 #include "sst/utilities/SincTable.h"   // if needed
@@ -167,6 +187,8 @@ inline SIMD_M128 process(QuadFilterUnitState *__restrict f, SIMD_M128 in)
     return SIMD_MM(mul_ps)(lp, gain);
 }
 } // namespace sst::filters::MyFilter
+
+#endif // INCLUDE_SST_FILTERS_MYFILTER_H
 ```
 
 **Key rules:**
@@ -241,7 +263,9 @@ If you only have one variant, just `return MyFilter::process;` directly without 
 **Create:** `include/sst/filters++/models/MyFilter.h`
 
 ```cpp
-#pragma once
+#ifndef INCLUDE_SST_FILTERS_PLUS_PLUS_MODELS_MYFILTER_H
+#define INCLUDE_SST_FILTERS_PLUS_PLUS_MODELS_MYFILTER_H
+
 #include "sst/filters.h"
 
 namespace sst::filtersplusplus::models::myfilter
@@ -259,7 +283,12 @@ inline const details::FilterPayload::configMap_t &getModelConfigurations()
     return configs;
 }
 } // namespace sst::filtersplusplus::models::myfilter
+
+#endif // INCLUDE_SST_FILTERS_PLUS_PLUS_MODELS_MYFILTER_H
 ```
+
+**No `#pragma once` anywhere in this repo** — every header uses
+`INCLUDE_SST_FILTERS_<PATH>_H` style guards. Match the neighbouring files exactly.
 
 **Edit:** `include/sst/filters++/enums.h` — add to `enum struct FilterModel`:
 ```cpp
@@ -382,9 +411,31 @@ Coefficient computation (`makeCoefficients`) stays scalar — it runs at control
 
 ---
 
-## Quick Reference: Existing Filter Enum Slots
+## The ModelConfig enums
 
-Check `include/sst/filters/FilterConfiguration.h` for current `FilterType` and `FilterSubType` values.
-Check `include/sst/filters++/enums.h` for current `FilterModel` hex values.
+`include/sst/filters++/enums.h` defines four enums, all sparse hex so new values slot in
+without renumbering. Read the file for current values — these are the shapes:
+
+- **`FilterModel`** — one per model (`CytomicSVF`, `K35`, `DiodeLadder`, `OBXD_*`,
+  `VintageLadder`, `CutoffWarp`, `ResonanceWarp`, `TriPole`, `Comb`, `SampleAndHold`,
+  `VemberClassic`, `VemberLadder`).
+- **`Passband`** — LP, HP, BP, Notch, and friends.
+- **`Slope`** — `Slope_6dB`/`12dB`/`18dB`/`24dB`, the asymmetric pole-mixing combinations
+  (`Slope_6dB12dB`, `Slope_12dB6dB`, …), `Slope_Morph`, and the comb mixes.
+- **`DriveMode`** — `Standard`, `Clean`, `Driven`, `NotchMild`, plus model-specific families
+  such as the `K35_*` drive levels.
+- **`FilterSubModel`** — model-specific variants, e.g. the vintage ladder's `RungeKutta`,
+  `Huov`, `Huov2010` and their compensated forms.
+
+A `ModelConfig` is `{Passband, Slope, DriveMode, FilterSubModel}` with `UNSUPPORTED` for
+whichever axes a model does not use. `getModelConfigurations()` maps each valid combination
+to its legacy `{FilterType, FilterSubType}` pair — that map *is* the definition of what the
+model supports, so a combination missing from it is a combination the UI will not offer.
+
+`enums.h` carries the reminder that adding a `FilterModel` means adding it to
+`Filter::availableModels` in `details/filter_impl.h` too. Both places, every time.
+
+Legacy `FilterType` and `FilterSubType` live in `include/sst/filters/FilterConfiguration.h`.
+`FilterSubType` values are plain integers shared across filters — check for collisions.
 
 Current `FilterModel` high watermark: `SampleAndHold = 0x85` — next slot would be `0x90` or similar.

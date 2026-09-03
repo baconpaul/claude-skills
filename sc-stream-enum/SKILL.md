@@ -9,9 +9,13 @@ trigger: |
 
 # sc-stream-enum: Streaming a New Enum in shortcircuit-xt
 
+**Repo:** `surge-synthesizer/shortcircuit-xt`. Paths are relative to the repo root.
+
 This skill implements the full pattern for making an enum JSON-streamable in shortcircuit-xt.
 There are three touch points: the **header** (declaration), the **.cpp** (implementation),
 and the **traits header** (tao::json wiring).
+
+For the wider serialization picture see the `shortcircuit-streaming` skill.
 
 ---
 
@@ -83,10 +87,16 @@ Add `STREAM_ENUM(...)` to the appropriate traits header in `src/scxt-core/json/`
 
 | Data domain | Traits file |
 |---|---|
-| `engine::Zone`, `engine::Group`, `engine::Bus`, `engine::Clipboard` | `engine_traits.h` |
+| `engine::Zone`, `engine::Group`, `engine::Part`, `engine::Bus`, group triggers, clipboard | `engine_traits.h` |
 | Modulation (`modulation::*`, LFO, step seq, etc.) | `modulation_traits.h` |
-| Sample-related | `sample_traits.h` |
 | Top-level / cross-cutting | `scxt_traits.h` |
+
+In practice nearly every `STREAM_ENUM` is in `engine_traits.h`, with a handful in
+`modulation_traits.h`. Confirm where a sibling type went before picking:
+
+```bash
+grep -rn 'STREAM_ENUM(' src/scxt-core/json/
+```
 
 ```cpp
 STREAM_ENUM(engine::Zone::PlayMode, engine::Zone::toStringPlayMode,
@@ -181,5 +191,14 @@ When the user provides an enum, do the following:
 If the enum is a free-standing enum (not inside a class), the `static` keyword is dropped from
 the function declarations and the `OwnerClass::` prefix is absent everywhere.
 
-If the traits file is ambiguous, ask the user: *"Which traits file should I add `STREAM_ENUM` to —
-engine_traits.h, modulation_traits.h, sample_traits.h, or scxt_traits.h?"*
+---
+
+## Backward compatibility
+
+The string is the wire format, so **renaming one breaks every saved patch containing it.**
+`fromString` returns the default for anything unrecognized, which means a rename does not
+crash — it silently resets the value. If you must rename, keep the old string accepted in
+`fromString` and only change what `toString` emits.
+
+Adding a new enumerator is safe in the other direction too: older builds reading a newer
+file fall back to the default rather than failing the load.

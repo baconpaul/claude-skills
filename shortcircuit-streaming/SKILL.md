@@ -1,397 +1,298 @@
 ---
 name: shortcircuit-streaming
-description: Reference for ShortCircuit XT serialization and messaging (src/scxt-core/json/, src/scxt-core/messaging/). Covers taocpp/json trait patterns, SC_DESCRIBE, c2s/s2c message pairs, three-thread architecture, and how to add new parameters or messages.
+description: Reference for ShortCircuit XT serialization and messaging (src/scxt-core/json/, src/scxt-core/messaging/). Covers taocpp/json trait patterns, SC_DESCRIBE metadata, c2s/s2c message pairs, the three-thread architecture, backward compatibility, and how to add a new parameter or message.
 user-invocable: true
 trigger: |
-  Use when adding parameters, messages, streaming traits, or working on the messaging/serialization layer in src/scxt-core/json/ or src/scxt-core/messaging/.
+  Use when adding parameters, messages, streaming traits, or working on the
+  messaging/serialization layer in src/scxt-core/json/ or src/scxt-core/messaging/.
 ---
 
-# ShortCircuit XT Streaming, Serialization & Messaging Reference
+# ShortCircuit XT Streaming and Messaging
 
-## Overview
+**Repo:** `surge-synthesizer/shortcircuit-xt`. Paths are relative to the repo root, and
+mostly to `src/scxt-core/`.
 
-ShortCircuit XT uses a sophisticated three-thread architecture to handle communication between the audio engine, serialization thread, and UI/client. This document covers the complete serialization system including taocpp/json trait patterns, parameter metadata, message passing, and how to extend each subsystem.
-
-**Key Files:**
-- JSON Streaming: `src/scxt-core/json/`
-- Messaging: `src/scxt-core/messaging/`
-- Message Categories: `src/scxt-core/messaging/client/`
-- Parameter Metadata: `src/scxt-core/datamodel/metadata_detail.h`
+Companion skills: `shortcircuit-engine` (the data being streamed), `shortcircuit-ui` (the
+client end), `sc-stream-enum` (procedure for streaming one enum).
 
 ---
 
-## 1. Three-Thread Architecture
-
-### Threading Model
-
-The engine operates with three independent threads that communicate via lock-free data structures and mutexes:
-
-**1. Audio Thread**
-- Runs `Engine::process()` continuously
-- Real-time safe: no allocations, only lock-free queues
-- Produces state updates (note on/off, macro changes, processor refreshes)
-- Consumes commands from serialization thread (parameter changes, structure modifications)
-
-**2. Serialization Thread**
-- Runs `MessageController::runSerialization()` loop
-- Can allocate memory and use standard mutexes
-- Bridges audio thread and client thread
-- Drains audio→serialization queue every 50ms or on wakeup
-- Processes client messages and executes them on audio thread via callbacks
-- Converts audio state updates to JSON and sends to client
-
-**3. Client Thread (UI)**
-- Can be any thread (UI, HTTP server, headless)
-- Sends JSON commands to serialization thread
-- Receives JSON state updates and metadata
-- No direct access to engine memory
-
-### Message Flow
+## 1. Three threads
 
 ```
-Client Thread                Serialization Thread           Audio Thread
-     |                              |                            |
-     | JSON c2s message            |                             |
-     +---> clientToSerializationQueue                           |
-     |                              | drains queue               |
-     |                              | locks modifyStructureMutex |
-     |                              | executes message           |
-     |                              |---> scheduleAudioThreadCallback()
-     |                              |                            |
-     |                              |     (lock-free ring buffer)
-     |                              |---> serializationToAudioQueue
-     |                              |                            |
-     |                              |                            | process()
-     |                              |                            | drains serializationToAudio
-     |                              |                            | executes function
-     |                              |                            | sends updates back
-     |                              |     (lock-free ring buffer)|
-     |                              |<--- audioToSerializationQueue
-     | JSON s2c message             |<--- (wakes serialization thread)
-     |<--- (via callback function)  |
-     |                              |
+Client / UI  ──c2s──▶  Serialization  ──lambda──▶  Audio
+     ▲                      │   ▲                    │
+     └────────s2c───────────┘   └────ring buffer─────┘
 ```
 
-**Key Data Structures:**
-- `serializationToAudioQueue`: `SimpleRingBuffer<SerializationToAudio, 1024>` (lock-free)
-- `audioToSerializationQueue`: `SimpleRingBuffer<AudioToSerialization, 1024*16>` (lock-free)
-- `clientToSerializationQueue`: `std::queue<string>` (mutex + condition_variable protected)
-- `engine.modifyStructureMutex`: Protects engine structure during serialization thread access
+**Audio** runs `Engine::processAudio()`. It drains `serializationToAudioQueue` and runs the
+queued lambdas, and pushes state notifications onto `audioToSerializationQueue`. Both are
+`sst::cpputils::SimpleRingBuffer`, lock-free. Nothing else here may allocate or block.
+
+**Serialization** runs `MessageController::runSerialization()`. It wakes on a condition
+variable or every ~50 ms, executes queued client messages under `modifyStructureMutex`,
+drains the audio queue, and pushes `s2c` messages back to registered clients. This thread
+may allocate, lock and do I/O — it is where sample loading and JSON streaming happen.
+
+**Client** may be the JUCE editor, the console UI, or a test harness. It sends `c2s`, gets
+`s2c` through a registered callback, and never touches engine memory. The single sanctioned
+exception is `Engine::SharedUIMemoryState`, read directly for VU and voice display.
+
+`MessageController::threadingChecker` asserts which thread you are on. If you are unsure
+whether code runs on audio or serialization, assert rather than guess.
+
+### Getting work onto the audio thread
+
+```cpp
+cont.scheduleAudioThreadCallback(
+    [](engine::Engine &e) { /* runs on the audio thread */ },
+    [](const engine::Engine &e) { /* then back on serialization, to reply to the client */ });
+```
+
+Three variants, and picking the wrong one causes rare, ugly bugs:
+
+| Call | Use for |
+|---|---|
+| `scheduleAudioThreadCallback` | Value changes. Cheap, non-structural. |
+| `scheduleAudioThreadCallbackUnderStructureLock` | Touching structure while the audio thread runs. |
+| `stopAudioThreadThenRunOnSerial` | Work that must happen with no audio thread at all — anything attaching or detaching samples, or resurrecting groups and parts from JSON. |
+
+The lambda is stored in a fixed-size ring-buffer slot. Capture small; do not capture
+anything that allocates on destruction from the audio side.
+
+### Wire format
+
+`c2s` and `s2c` payloads serialize with **msgpack**, not JSON — see `PROCESS_AS_JSON` in
+`messaging/client/detail/client_serial_impl.h`. Flip it to 1 locally when you want to read
+messages during debugging. Patch files on disk are JSON; the message bus is not.
 
 ---
 
-## 2. JSON Serialization System (taocpp/json Traits)
+## 2. Streaming with taocpp/json
 
-### Base Pattern: SC_STREAMDEF
+### SC_STREAMDEF
 
-ShortCircuit uses `taocpp/json` library with custom trait specializations. The fundamental macro is `SC_STREAMDEF`, which defines serialize/deserialize behavior:
+Trait specializations live in `json/`. The core macro is in `json/scxt_traits.h`:
 
 ```cpp
 SC_STREAMDEF(MyType,
     SC_FROM({
-        // Serialize: construct JSON object from MyType 't'
-        v = {
-            {"fieldname", t.fieldname},
-            {"otherfield", t.otherfield}
-        };
+        v = {{"field", t.field}, {"other", t.other}};      // t is the source object
     }),
     SC_TO({
-        // Deserialize: populate MyType 'result' from JSON 'v'
-        findIf(v, "fieldname", result.fieldname);
-        findIf(v, "otherfield", result.otherfield);
-    })
-)
+        findIf(v, "field", result.field);                  // result is the target
+        findIf(v, "other", result.other);
+    }))
 ```
 
-**Breakdown:**
-- `SC_FROM`: Lambda receives JSON object `v` and source object `t`. Must set `v` to JSON representation.
-- `SC_TO`: Lambda receives JSON `v` and target reference `result`. Must extract values from `v` into `result`.
-- Available helpers: `findIf()`, `findOrSet()`, `findEnumIf()`, `addUnlessDefault()`
+`SC_FROM` builds JSON from `t`. `SC_TO` populates `result` from `v`.
 
-### Traits File Organization
+### Helpers
 
-| File | Covers |
-|------|--------|
-| `scxt_traits.h` | Base `scxt_traits<T>` template, utility functions |
-| `engine_traits.h` | Engine, Part, Group, Zone, Patch, Macro (~900 lines) |
-| `modulation_traits.h` | Modulator storage, routing matrices, envelope/LFO |
-| `sample_traits.h` | Sample metadata and sample manager state |
-| `dsp_traits.h` | DSP parameter storage and processor configuration |
-| `datamodel_traits.h` | ParamMetaData serialization |
-| `utils_traits.h` | Utility structures and types |
-| `selection_traits.h` | Selection manager state |
+| Helper | Behaviour |
+|---|---|
+| `findIf(v, "key", r)` | Read if present; leave `r` alone if not. Returns bool. |
+| `findIf(v, {"old", "new"}, r)` | Try several key names — how a renamed field stays loadable. |
+| `findOrSet(v, "key", def, r)` | Read, else assign `def`. **This is the one to reach for on a new field.** |
+| `findOrDefault(v, "key", r)` | Read, else value-initialize. |
+| `findEnumIf(v, "key", r)` | Read an int and cast to enum. |
+| `addUnlessDefault<T>(v, "key", def, val)` | Only write when non-default. Keeps files small; costs you nothing on read because the reader defaults. |
 
-### Adding a New Streamable Field
+### Traits files
 
-**Step 1: Add SC_STREAMDEF to appropriate traits file**
+`ls src/scxt-core/json/` is the index. Roughly: `engine_traits.h` for
+engine/part/group/zone/patch/bus, `modulation_traits.h` for modulators and matrices,
+`sample_traits.h`, `dsp_traits.h`, `datamodel_traits.h` for `ParamMetaData`,
+`selection_traits.h`, `missing_resolution_traits.h`, `utils_traits.h`, and `scxt_traits.h`
+for the base template and the macros themselves. `extensions.h` and `stream.{h,cpp}` hold
+the entry points.
 
-Example: adding a field to `engine::Group`:
+If you cannot tell which file a type belongs in, find where its siblings are declared and
+follow them.
 
-```cpp
-// In engine_traits.h, find the SC_STREAMDEF(scxt::engine::Group, ...)
-SC_STREAMDEF(scxt::engine::Group, SC_FROM({
-    // ... existing fields ...
-    v["newFieldName"] = from.newFieldName;
-}), SC_TO({
-    // ... existing fields ...
-    findIf(v, "newFieldName", result.newFieldName);
-    // OR with explicit default:
-    findOrSet(v, "newFieldName", defaultValue, result.newFieldName);
-}))
-```
+### Enums
 
-**Step 2: Handle Enums with STREAM_ENUM**
+Enums need `STREAM_ENUM` plus a `toString`/`fromString` pair on the owning class. That is
+its own three-file procedure — use the `sc-stream-enum` skill.
 
-For enum fields, use `STREAM_ENUM` macro:
+`STREAM_ENUM_WITH_DEFAULT` omits the key entirely when the value equals the given default.
+Use it sparingly and only where the enum has one tightly controlled use, because it makes
+the absence of a key meaningful.
 
-```cpp
-// Before the containing type's SC_STREAMDEF:
-STREAM_ENUM(engine::Group::PlayMode,
-            engine::Group::toStringPlayMode,
-            engine::Group::fromStringPlayMode);
+### Conditional streaming
 
-// Then in SC_STREAMDEF, reference it normally:
-v["playMode"] = from.playMode;  // Automatically uses STREAM_ENUM trait
-```
-
-The enum class must implement `toStringXxx` and `fromStringXxx` static functions. See `sc-stream-enum` skill for the full DECLARE_ENUM_STRING pattern.
-
-**Step 3: Optional - DAW-conditional Streaming**
+The current reason for streaming is a thread-local, set by
+`Engine::StreamGuard(Engine::StreamReason::…)` with values `IN_PROCESS`, `FOR_MULTI`,
+`FOR_PART`, `FOR_DAW`. Read it through the macros:
 
 ```cpp
 SC_FROM({
-    if (SC_STREAMING_FOR_DAW) {
-        v["dawSpecificField"] = from.dawSpecificField;
-    }
+    if (SC_STREAMING_FOR_DAW)
+        v["dawOnlyThing"] = t.dawOnlyThing;
 })
 ```
 
-### Utility Functions
+`SC_STREAMING_FOR_DAW`, `SC_STREAMING_FOR_MULTI`, `SC_STREAMING_FOR_DAW_OR_MULTI`.
 
-| Function | Purpose |
-|----------|---------|
-| `findIf(v, "key", result.field)` | Extract with fallback to current value |
-| `findIf(v, {"old", "new"}, result.field)` | Try multiple keys (backward compat) |
-| `findOrSet(v, "key", default, result.field)` | Extract with explicit default |
-| `findEnumIf(v, "key", result.field)` | Read int, cast to enum |
-| `addUnlessDefault<T>(v, "key", def, from.field)` | Only serialize if non-default |
+### Backward compatibility
 
-### Streaming Guards and Context
+`configuration.h` holds `currentStreamingVersion` as a date-shaped hex constant. **Bump it
+when you change the format in a way older readers or newer readers need to know about**,
+and read its current value from the file — never quote one from memory.
+
+While unstreaming a full engine, the version the file was written with is available:
 
 ```cpp
-{
-    engine::Engine::StreamGuard sg(engine::Engine::FOR_PART);  // or DAW, MULTI
-    json::unstreamEngineState(engine, jsonString);
-}
+if (SC_UNSTREAMING_FROM_PRIOR_TO(0x2026'08'11))
+    result.thing = legacyDefaultFor(result);
 ```
 
-Guard types: `FOR_PART` (single part), `DAW` (full engine state), `MULTI` (multi-file format).
+The rule that keeps old patches loading: **a new field must have a sensible value when the
+key is absent.** `findOrSet` with a default is usually the whole job; a version check is
+only needed when the correct default depends on other fields.
+
+`tests/streaming.cpp` and `tests/extension_guarantee_tests.cpp` cover this. A format change
+without a test there is a format change that will regress.
 
 ---
 
-## 3. Parameter Metadata (SC_DESCRIBE)
+## 3. Parameter metadata (SC_DESCRIBE)
 
-### Purpose
-
-`SC_DESCRIBE` creates `ParamMetadata` objects describing parameter ranges, scales, display formats, and UI hints — without storing actual values. Used for UI binding and validation.
-
-### Pattern (in `src/scxt-core/datamodel/metadata_detail.h`)
+`datamodel/metadata_detail.h`. `SC_DESCRIBE` attaches `ParamMetaData` — range, default,
+display format, UI hints — to a struct's fields. It describes; it never stores values.
 
 ```cpp
 SC_DESCRIBE(MyDataType, {
-    SC_FIELD(memberVariable, pmd()
-        .asPercent()
-        .withDefault(0.5)
-        .withName("Display Name")
-        .withRange(0.f, 1.f)
-    );
+    SC_FIELD(member, pmd().asPercent().withDefault(0.5f).withName("Depth"));
+    SC_FIELD_ARRAY(members, N, pmd().asDecibel());
+    SC_FIELD_ARRAY_MEMBER(items, field, N, pmd().asPan());
+    SC_FIELD_COMPUTED(member, basePmd, dynamicFn);   // metadata depending on runtime state
 })
 ```
 
-### Field Binding Macros
+`SC_FIELD_COMPUTED` is for parameters whose range or naming depends on the object's state —
+a processor parameter whose meaning changes with the processor type, for instance.
 
-| Macro | Use case |
-|-------|----------|
-| `SC_FIELD(member, pmd())` | Single field |
-| `SC_FIELD_ARRAY(member, N, pmd())` | Array of N identical fields |
-| `SC_FIELD_ARRAY_MEMBER(arr, member, N, pmd())` | Field in array of structs |
+The builder methods themselves (`asPercent`, `asEnvelopeTime`, `withUnorderedMapFormatting`,
+`canTemposync`, …) belong to `sst-basic-blocks`. Those are documented in the
+`sst-param-metadata` skill, which is the place to look for display scales, string
+round-tripping and modulation readouts.
 
-### ParamMetadata Builder Methods
-
-**Type:**
-- `.asInt()`, `.asPercent()` (0..1), `.asPercentBipolar()` (-1..1)
-- `.asBool()` / `.asOnOffBool()`
-- `.withRange(min, max)`
-
-**Display:**
-- `.withName("Name")`, `.withUnits("dB")`
-- `.withDefault(val)`
-- `.withUnorderedMapFormatting({...})` — enum to string map
-- `.withQuantizedInterval(1.f)` — quantization step
-
-**Modulation:**
-- `.canTemposync()`, `.canExtend()`, `.canAbsolute()`, `.canDeactivate()`
-- `.supportsStringConversion()` — text input support
+The UI binds widgets off this metadata, so a missing or wrong `SC_DESCRIBE` shows up as a
+knob with the wrong range rather than a compile error.
 
 ---
 
-## 4. Client Message System
+## 4. Messages
 
-### Three Message Macro Types
+Message structs live in `messaging/client/*_messages.h` — `ls` that directory for the
+current set; the filenames say what they cover (zone, group, part, processor, mixer,
+macro, browser, selection, structure, patch_io, interaction, missing_resolution,
+enginestatus, debug).
 
-#### CLIENT_TO_SERIAL (C2S)
+### The macros
 
-```cpp
-CLIENT_TO_SERIAL(ClassName, c2s_message_id, PayloadType, {
-    // executeBody: runs on serialization thread
-    // Available: payload, engine, cont (MessageController)
-    doSomethingWithPayload(payload, engine, cont);
-})
-```
-
-#### SERIAL_TO_CLIENT (S2C)
+Defined in `messaging/client/client_macros.h`.
 
 ```cpp
-SERIAL_TO_CLIENT(ClassName, s2c_message_id, PayloadType, onClientMethod)
-// Client must implement: void onClientMethod(const PayloadType &)
+// UI → serialization
+CLIENT_TO_SERIAL(MyMessage, c2s_my_message, PayloadType, {
+    /* body runs on the serialization thread; payload, engine, cont are in scope */
+});
+
+// UI → serialization, payload bound to a specific engine struct
+CLIENT_TO_SERIAL_CONSTRAINED(MyMessage, c2s_my_message, PayloadType, engine::Zone::SomeStruct, {
+    /* … */
+});
+
+// serialization → UI
+SERIAL_TO_CLIENT(MyNotification, s2c_my_notification, PayloadType, onMyNotification);
+
+// paired request/response
+CLIENT_SERIAL_REQUEST_RESPONSE(MyThing, c2s_id, C2SPayload, s2c_id, S2CPayload,
+                               executeSerialization, onClientMethod);
 ```
 
-#### CLIENT_SERIAL_REQUEST_RESPONSE
+**The macro emits the `ClientToSerializationType<>` specialization itself.** You do not
+hand-write dispatch registrations — older instructions saying to add one to
+`client_serial_impl.h` are obsolete.
 
-```cpp
-CLIENT_SERIAL_REQUEST_RESPONSE(ClassName, c2s_id, C2SPayload, s2c_id, S2CPayload,
-                               executeSerialization, onClientMethod)
-```
+The `_CONSTRAINED` variant carries a `bound_t` naming the engine struct the payload edits.
+That is what lets the generic offset-based update helpers in
+`messaging/client/detail/message_helpers.h` find the field, and what the UI's begin-edit /
+undo-gesture machinery keys off. **Prefer it for anything editing a field inside a known
+struct** — you get undo grouping for free.
 
-### Message ID Enumeration
+### Payloads
 
-In `client_serial.h` — must be contiguous, ending with `num_` entry:
+Anything msgpack-serializable: primitives, `std::string`, `std::vector`, `std::array`,
+`std::tuple`, or a struct with an `SC_STREAMDEF`. Many messages use the shared
+`detail::…DiffMsg_t` tuple shapes rather than bespoke structs — look there before
+inventing one.
 
-```cpp
-enum ClientToSerializationMessagesIds {
-    c2s_register_client,
-    // ... existing ...
-    c2s_my_new_message,   // <-- add here
-    num_ClientToSerializationMessagesIds
-};
-```
-
-### Payload Types
-
-Payloads must be taocpp/json-serializable:
-- Primitives: `int`, `float`, `bool`, `std::string`
-- STL: `std::vector<T>`, `std::array<T,N>`, `std::tuple<T1, T2, ...>`
-- Custom structs with `SC_STREAMDEF` trait
+Payloads cross a fixed-size queue. Keep them small; do not put a whole patch in one where
+an index would do.
 
 ---
 
-## 5. Key Message Categories
+## 5. Adding a parameter, end to end
 
-| File | C2S (requests) | S2C (notifications) |
-|------|----------------|---------------------|
-| `selection_messages.h` | `ApplySelectActions`, `SelectPart` | `SetSelectionState` |
-| `enginestatus_messages.h` | `UnstreamEngineState`, `StopSounds`, `RequestEngineStatus` | `EngineStatusUpdate`, `SendActivityNotification` |
-| `group_messages.h` | `UpdateGroupOutputFloatValue`, `UpdateGroupTriggerConditions` | `GroupOutputInfoUpdated` |
-| `zone_messages.h` | `UpdateZoneOutput`, `UpdateZoneMapping`, `DeleteZone`, `AddSampleToZone` | `ZoneOutputInfoUpdated`, `ZoneMapDisplayData` |
-| `group_or_zone_messages.h` | `UpdateZoneOrGroupEGFloatValue`, `UpdateZoneOrGroupModStorage` | `ZoneOrGroupEGStateUpdated` |
-| `modulation_messages.h` | `UpdateZoneRoutingRow`, `UpdateGroupRoutingRow` | `UpdateZoneMatrix`, `UpdateGroupMatrix` |
-| `processor_messages.h` | `SetSelectedProcessorType`, `UpdateSingleProcessorFloatValue` | `ProcessorMetadataAndData` |
-| `macro_messages.h` | `SetMacroValue`, `SetMacroConfiguration` | `MacroValueUpdated` |
-| `mixer_messages.h` | `SetBusEffectToType`, `SetBusEffectStorage` | `SendBusEffectFullData` |
-| `patch_io_messages.h` | `SaveMulti`, `LoadMulti`, `SavePart`, `LoadPartInto` | `PatchSaveComplete` |
-| `browser_messages.h` | `AddBrowserLocation`, `RequestBrowserUpdate` | `RefreshBrowser` |
-| `structure_messages.h` | `CreateGroup`, `DeleteGroup`, `MoveZone`, `AddBlankZone` | `SendPGZStructure`, `StructureChangeBroadcast` |
+1. **Field** on the engine struct (`engine/…`).
+2. **Streaming** — a line in the relevant `SC_STREAMDEF`, using `findOrSet` with a default
+   so old patches still load.
+3. **Metadata** — an `SC_FIELD` in the struct's `SC_DESCRIBE`.
+4. **Message** — usually none. If the struct already has a `CLIENT_TO_SERIAL_CONSTRAINED`
+   update message covering it, the offset-based path handles a new field with no new
+   message at all. Only add one for genuinely new behaviour.
+5. **New message id**, if you did add one: append to the enum in `client_serial.h`, before
+   the `num_…` sentinel. The ids must stay contiguous.
+6. **Response handler** — see `shortcircuit-ui` §S2C.
+7. **Widget** — see `shortcircuit-ui`.
+8. **Test** — `tests/streaming.cpp` for round-tripping,
+   `tests/message_bounds_tests.cpp` if you touched the id space.
 
----
-
-## 6. Serialization Thread Lifecycle
-
-**Running Loop** (in `MessageController::runSerialization()`):
-
-1. Acquire lock on `clientToSerializationMutex`
-2. Wait on condition_variable with 50ms timeout
-3. Release lock
-4. If client message: execute under `modifyStructureMutex`
-5. Drain `audioToSerializationQueue` while locked
-   - Parse each message via `parseAudioMessageOnSerializationThread()`
-   - Send updates to client via callback
-6. Compress macro updates (batch them)
-7. Repeat
-
-**`scheduleAudioThreadCallback()`** — from serialization to audio thread:
-```cpp
-cont.scheduleAudioThreadCallback(
-    [](engine::Engine &e) { /* modify state — runs on audio thread */ },
-    [](const engine::Engine &e) { /* serialize back to client — runs on serialization thread */ }
-);
-```
-
-**`parseAudioMessageOnSerializationThread()` handles:**
-- `a2s_structure_refresh`: Send PGZ structure to client
-- `a2s_macro_updated`: Add to compression batch
-- `a2s_processor_refresh`: Request metadata update
-- `a2s_delete_this_pointer`: Cleanup allocation
-- `a2s_schedule_sample_purge`: Unload unused samples
+Steps 1–3 are frequently the whole task. Reach for step 4 last.
 
 ---
 
-## 7. Message Implementation Checklist
+## 6. Serialization loop
 
-### Adding a New C2S Message
+`MessageController::runSerialization()`:
 
-1. Add enum to `ClientToSerializationMessagesIds` in `client_serial.h`
-2. Define payload type (struct with `SC_STREAMDEF`, or tuple/primitive)
-3. Add `SC_STREAMDEF` in appropriate `*_traits.h` if needed
-4. Implement in `*_messages.h`:
-   ```cpp
-   CLIENT_TO_SERIAL(MyMessage, c2s_my_message, PayloadType,
-                    cont.scheduleAudioThreadCallback([p=payload](auto &e){ /*...*/ }));
-   ```
-5. Add specialization in `client_serial_impl.h`:
-   ```cpp
-   template <> struct ClientToSerializationType<c2s_my_message> { typedef MyMessage T; };
-   ```
+1. Wait on the condition variable, up to ~50 ms.
+2. Execute any client messages, under `modifyStructureMutex`.
+3. Drain `audioToSerializationQueue` through `parseAudioMessageOnSerializationThread()` —
+   structure refreshes, macro updates, processor refreshes, deferred deletes, sample purge
+   requests.
+4. Coalesce batched updates (macros especially) and send `s2c` to registered clients.
 
-### Adding a New S2C Message
-
-1. Add enum to `SerializationToClientMessageIds`
-2. Implement: `SERIAL_TO_CLIENT(MyNotification, s2c_my_notification, PayloadType, onMyNotification);`
-3. Add specialization in `client_serial_impl.h`
-4. Client implements `void onMyNotification(const PayloadType &)`
-
-### Sending Messages
-
-```cpp
-// Client → serialization:
-messaging::client::clientSendToSerialization(MyMessage(payload), messageController);
-
-// Serialization → client:
-serializationSendToClient(s2c_my_notification, payload, messageController);
-
-// Serialization → audio thread:
-cont.scheduleAudioThreadCallback([](auto &e) { /* work */ });
-```
+Audio-thread notifications are `a2s_*` ids in `messaging/audio/`. Note
+`a2s_delete_this_pointer`: the audio thread cannot free, so it hands the pointer back for
+the serialization thread to destroy. If you allocate something the audio thread stops
+using, that is the mechanism.
 
 ---
 
-## 8. Common Pitfalls
+## 7. Pitfalls
 
-| Pitfall | Solution |
-|---------|----------|
-| Custom payload with no `SC_STREAMDEF` | Add trait to appropriate `*_traits.h` |
-| Locking/allocating on audio thread | Never. Use ring buffers and fixed-size payloads |
-| Modifying engine structure without lock | All structure changes on serialization thread need `modifyStructureMutex` |
-| Missing `ClientToSerializationType<>` specialization | Every enum needs a specialization in `client_serial_impl.h` |
-| Old patch formats failing to load | Use `findOrSet()` with sensible defaults; check `SC_UNSTREAMING_FROM_PRIOR_TO()` |
+| Symptom | Cause |
+|---|---|
+| Compile error in a trait | Payload type has no `SC_STREAMDEF`. Add one in the matching `*_traits.h`. |
+| Old patches load with zeros | Used `findIf` where the field needed `findOrSet` with a real default. |
+| Preprocessor error in a message body | A `<A,B>` template argument list inside a macro body. Wrap the call in an extra set of parentheses. |
+| Change applies but the UI never updates | Nothing sent `s2c`, or the handler did not fire the data-cache notification. |
+| Intermittent crash on load | Sample attach done via `scheduleAudioThreadCallback` instead of `stopAudioThreadThenRunOnSerial`. |
+| Structure change races | Mutated structure without `modifyStructureMutex`. |
 
 ---
 
-## 9. Key Entry Points
+## 8. Entry points
 
 | Task | Where |
-|------|-------|
-| Patch streaming | `json::streamPatch()`, `json::unstreamEngineState()` |
+|---|---|
+| Stream / unstream a patch | `json::streamEngineState`, `json::unstreamEngineState`, `json::unstreamPartState` (`json/stream.h`) |
 | Message dispatch | `client::serializationThreadExecuteClientMessage()` |
 | Client registration | `MessageController::registerClient()` |
-| Main coordinator class | `MessageController` in `messaging.h` |
-| Parameter descriptors | `ParamMetaData` in `sst-basic-blocks/ParamMetadata.h` |
+| Coordinator | `MessageController` in `messaging/messaging.h` |
+| Send from client | `messaging::client::clientSendToSerialization(Msg(payload), msgController)` |
+| Send to client | `serializationSendToClient(s2c_id, payload, msgController)` |

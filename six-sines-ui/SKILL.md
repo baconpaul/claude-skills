@@ -1,265 +1,221 @@
 ---
 name: six-sines-ui
-description: Reference for the Six Sines synthesizer UI (src/ui/). Covers panel hierarchy, data binding patterns, widget types, modulation display, editor layout, and message passing. Use before making UI changes.
+description: Reference for the Six Sines synthesizer UI (src/ui/). Covers the editor and its patchMain binding, the PatchContinuous/PatchDiscrete data model, the createComponent factory, the panel/sub-panel navigation model, the DAHDSR/LFO/Modulation component templates, clipboard, presets and theming.
 user-invocable: true
 trigger: |
-  Use when the user wants to modify the UI, add controls, change layout, add panels, wire new
-  parameters to widgets, or work on any code in src/ui/.
+  Use when modifying the Six Sines UI, adding controls, changing layout, adding panels,
+  wiring parameters to widgets, or working on any code in src/ui/.
 ---
 
-# Six Sines UI Reference
+# Six Sines UI
 
-**Project root:** `/Users/paul/dev/music/sidequests/six-sines`
-**UI framework:** JUCE + sst-jucegui
-**Editor size:** 688×812 px fixed
+**Repo:** `baconpaul/six-sines`. Paths are relative to the repo root.
+**Framework:** JUCE, through `sst-jucegui`.
 
----
+Companion skill: `six-sines-dsp` — read its §3 (the node model) and §9 (patch/patchMain)
+before working here, because the UI mirrors both.
 
-## Panel Hierarchy
-
-```
-SixSinesEditor (jcmp::WindowPanel, 688×812)
-├── PresetButton (JogUpDownButton)
-├── VUMeter
-├── SourcePanel (jcmp::NamedPanel)        — 6 operators: ratio knobs, power toggles
-├── MatrixPanel (jcmp::NamedPanel)        — 6×6 routing matrix (diagonal=self, upper=op→op)
-├── MainPanel (jcmp::NamedPanel)          — output level, pan, fine-tune, playmode button
-├── MixerPanel (jcmp::NamedPanel)         — per-operator level, pan, solo
-├── MacroPanel (jcmp::NamedPanel)         — 6 macro controls
-└── SinglePanel (jcmp::NamedPanel)        — modal edit panel (hamburger menu navigation)
-    ├── MainSubPanel
-    ├── MainPanSubPanel
-    ├── FineTuneSubPanel
-    ├── PlayModeSubPanel
-    ├── MatrixSubPanel
-    ├── SelfSubPanel
-    └── SourceSubPanel
+```bash
+cmake --build $B --target six-sines_standalone --parallel
 ```
 
-**Layout (resized()):**
-```
-┌─────────────────────────────────────┐
-│ [PresetButton]      [VUMeter]       │  33px
-├──────────────────┬──────────────────┤
-│ SourcePanel      │ MainPanel        │  ~79px
-├──────────────────┼──────────────────┤
-│ MatrixPanel      │ MixerPanel       │  ~350px
-│                  │ MacroPanel       │
-├──────────────────┴──────────────────┤
-│ SinglePanel (modal sub-panels)      │  220px
-└─────────────────────────────────────┘
-```
-`flipSourceAndMatrix` flag (default on) inverts vertical order of Source/Matrix.
+Build the standalone, not `six-sines_all` — the latter overwrites installed plugin bundles.
 
 ---
 
-## File Map
+## 1. The editor binds patchMain, it does not own a copy
 
-```
-src/ui/
-├── six-sines-editor.h/cpp     — Root editor: queue management, idle timer, panel lifecycle
-├── source-panel.h/cpp         — SourcePanel + SourceSubPanel
-├── matrix-panel.h/cpp         — MatrixPanel + MatrixSubPanel
-├── main-panel.h/cpp           — MainPanel + MainSubPanel
-├── mainpan-sub-panel.h/cpp    — MainPanSubPanel
-├── finetune-sub-panel.h/cpp   — FineTuneSubPanel
-├── playmode-sub-panel.h/cpp   — PlayModeSubPanel
-├── self-sub-panel.h/cpp       — SelfSubPanel (self-feedback node editing)
-├── mixer-panel.h/cpp          — MixerPanel
-├── macro-panel.h/cpp          — MacroPanel
-├── patch-data-bindings.h      — PatchContinuous, PatchDiscrete, data binding helpers
-├── lffo-components.h          — LFOComponents<Comp, Patch> mixin
-├── dahdsr-components.h        — DAHDSRComponents<Comp, PatchPart> mixin
-├── modulation-components.h    — ModulationComponents<Comp, Patch> mixin
-├── clipboard.h/cpp            — Clipboard (copy/paste for env/LFO/mod sets)
-├── knob-highlight.h/cpp       — KnobHighlight overlay
-├── preset-data-bindings.h/cpp — PresetDataBinding (factory + user presets)
-├── vu-meter.h/cpp             — VUMeter
-└── component-helpers.h        — createComponent, createRescaledComponent, layout helpers
-```
-
----
-
-## Data Binding
-
-### `PatchContinuous` (float parameters)
-Inherits `jdat::Continuous`. Reads/writes `editor.patchCopy.param.value`.
-
-### `PatchDiscrete` (int/enum parameters)
-Inherits `jdat::Discrete`. Same access pattern.
-
-### Wiring a parameter to a widget
-Use `createComponent`:
 ```cpp
-template <typename P, typename T, typename Q, typename... Args>
-void createComponent(SixSinesEditor &e, P &panel, const Param &parm,
-                     std::unique_ptr<T> &cm, std::unique_ptr<Q> &pc, Args... args)
+struct SixSinesEditor : jcmp::WindowPanel, ScreenHolder<SixSinesEditor>
+{
+    Patch &patchMainRef;    // bound to Synth::patchMain
+    SixSinesEditor(Patch &patchMain, Synth::audioToMainQueue_t &, ...);
 ```
-- `T` = widget type (Knob, VSlider, MenuButton, ToggleButton, …)
-- `Q` = PatchContinuous or PatchDiscrete
-- Automatically wires: onBeginEdit, onEndEdit, onIdleHover, tooltip, CLAP param ID
 
-For non-linear mapping (log curves, throw zones):
+This is the whole model. **`patchMainRef` is the UI's data — there is no separate UI copy
+to keep in sync.** A widget reads a `Param` straight out of `patchMainRef.paramMap`, and
+writing one writes `patchMain` directly and *then* tells the audio thread.
+
+That is the opposite of a "dumb terminal" design and it is deliberate: the main thread
+owns `patchMain`, the audio thread owns `patch`, and the CLAP adapter reads only
+`patchMain`. Nothing has to wait for an echo before displaying.
+
+Editor size is fixed: `edWidth` / `edHeight` in `six-sines-editor.h`. Read them; the layout
+has been reproportioned before.
+
+### Idle
+
+An `idleTimer` drives `SixSinesEditor::idle()`, which does two things:
+
+1. **Checks `uiForceRebuild`.** An out-of-band write to `patchMain` — host `stateLoad`,
+   preset load, an inactive `paramsFlush` — bumps that atomic. `patchMainRef` already holds
+   the new values, so the editor calls `rebuildFromPatchMain()` to refresh every widget.
+2. **Drains `audioToMain`.** `UPDATE_PARAM` is the host-automation echo and goes through
+   `setAndSendParamValue(id, value, /*notifyAudio*/ false)` — writing the model and
+   refreshing the widget without dirtying the patch or bouncing the value back. The rest is
+   telemetry: VU, voice count, CPU, sample rate, MTS pointer.
+
+`editorActive` gates the audio thread's telemetry pushes, so a closed editor costs nothing.
+
+## 2. Data bindings
+
+`patch-data-bindings.h`. Two adapters implement the `sst-jucegui` data interfaces over a
+parameter id:
+
 ```cpp
-createRescaledComponent(editor, panel, param, componentPtr, rescalerPtr)
-// rescalerPtr = CubicThrowRescaler<PatchContinuous>
+struct PatchContinuous : jdat::Continuous { SixSinesEditor &editor; uint32_t pid; Param *p; ... };
+struct PatchDiscrete   : jdat::Discrete   { ... };
 ```
 
-### Parameter update flow
-```
-User drags knob
-  → onBeginEdit → editor sends BEGIN_EDIT to audio thread
-  → setValueFromGUI() → updates patchCopy + queues SET_PARAM message
-  → requestParamsFlush() → notifies CLAP host
-  → onEndEdit → sends END_EDIT
-```
+Both resolve `pid` through `patchMainRef.paramMap` in their constructor and **assert and
+terminate if the id is not there** — a parameter you forgot to push in `Patch::params()`
+fails loudly at startup rather than silently doing nothing.
 
-Audio → UI updates via `audioToUIQueue` in `SixSinesEditor::idle()` (runs at ~60fps):
+`setValueFromGUI` does four things in order: write `p->value`, mark the patch dirty, push
+`SET_PARAM` onto `mainToAudio`, request a params flush so the host sees it.
+
+Display strings come from `p->meta` (`ParamMetaData` — see the `sst-param-metadata` skill).
+`PatchContinuous::setTemposyncPowerPartner` lets a rate control render as a beat fraction
+when its temposync toggle is on; the partner is another `jdat::Discrete`.
+
+`onPullFromMin` / `onPullFromDef` fire when a control leaves its minimum or default — used
+for "turning this up should also switch that on" behaviour.
+
+## 3. createComponent
+
+Never wire a control by hand. `createComponent` builds the widget and its binding together
+and attaches everything:
+
 ```cpp
-if (aum->action == UPDATE_PARAM)  setAndSendParamValue(id, value, false);
-if (aum->action == UPDATE_VU)     vuMeter->setLevels(v1, v2);
+createComponent(editor, *this, patch.someNode.someParam, myWidget, myWidgetData, args...);
 ```
 
----
+It sets up:
 
-## Widget Types
+- the binding (`PatchContinuous` or `PatchDiscrete`) and `setSource`
+- `onBeginEdit` / `onEndEdit` pushing `BEGIN_EDIT` / `END_EDIT` to the audio thread, which
+  is what gives the host proper automation gestures
+- tooltip show/update/hide on edit, idle hover and popup
+- the right-click popup menu for continuous controls
+- `setClapParamId`, so the host can map the widget to its parameter
+- registration in `editor.componentByID[id]`, used by `rebuildFromPatchMain`
+- `panelSelectGestureFor`, so touching the control also selects its panel
 
-| Widget | Use |
-|--------|-----|
-| `jcmp::Knob` | Continuous rotary (ratio, level, pan, depth) |
-| `jcmp::VSlider` | Vertical slider (DAHDSR envelope times) |
-| `jcmp::HSliderFilled` | Horizontal slider with fill (mod depth, feedback) |
-| `jcmp::MenuButton` | Discrete selector (LFO shape, trigger mode, mod source/target) |
-| `jcmp::MultiSwitch` | Multi-option toggle (waveform, mode) |
-| `jcmp::ToggleButton` | Boolean (active, solo, temposync, bipolar) |
-| `jcmp::TextPushButton` | Action button with custom callback |
-| `jcmp::JogUpDownButton` | Preset navigation |
-| `jcmp::GlyphButton` | Icon button (+/- ratio steps) |
-| `jcmp::RuledLabel` | Section header with divider line |
-| `jcmp::Label` | Read-only text |
-| `jcmp::DraggableTextEditableValue` | Numeric text input |
+`createRescaledComponent` is the same thing with a rescaler in between — e.g.
+`PatchContinuous::cubic_t`, a cubic throw for controls that need fine resolution near zero.
 
----
+To suppress tooltips for a widget type, specialize by widget only:
 
-## Mixin Templates
-
-Sub-panels mix in up to three templates. Each provides setup + member variables:
-
-### `DAHDSRComponents<Comp, PatchPart>`
-6 VSliders (D/A/H/D/S/R) + 3 shape knobs (attack/decay/release curve).
 ```cpp
-void setupDAHDSR(SixSinesEditor &e, juce::Component *comp,
-                 const PatchPart &node, bool hasDelay=true);
-void layoutDAHDSR(juce::Rectangle<int> bounds);
+template <> constexpr bool suppressTooltipByWidget<MyWidget>() { return true; }
 ```
 
-### `LFOComponents<Comp, Patch>`
-Rate knob, deform knob, start-phase knob, shape selector, temposync toggle, bipolar toggle, enveloped toggle.
+That covers every binding of that widget type. `JogUpDownButton` is already specialized —
+it shows its value in the label.
+
+## 4. The component templates mirror the DSP mixins
+
+The DSP side composes nodes from `EnvelopeSupport`, `LFOSupport` and `ModulationSupport`.
+The UI composes panels from the matching three:
+
 ```cpp
-void setupLFO(SixSinesEditor &e, juce::Component *comp, const Patch &node);
-void layoutLFO(juce::Rectangle<int> bounds);
+template <typename Comp, typename PatchPart> struct DAHDSRComponents;      // dahdsr-components.h
+template <typename Comp, typename Patch>     struct LFOComponents;         // lfo-components.h
+template <typename Comp, typename Patch>     struct ModulationComponents;  // modulation-components.h
 ```
-Temposync: `setTemposyncPowerPartner(discretePtr)` links sync toggle to rate knob format.
 
-### `ModulationComponents<Comp, Patch>`
-`numModsPer=3` slots, each: source MenuButton, target MenuButton, HSliderFilled depth.
-```cpp
-void setupModulation(SixSinesEditor &e, juce::Component *comp, const Patch &node);
-void layoutModulation(juce::Rectangle<int> bounds);
-void resetSourceLabel(int i);   // re-reads source name from modMatrixConfig
-void resetTargetLabel(int i);   // re-reads target name from patchPtr->targetList
-```
-Width constant: `uicModulationWidth = 150px`.
+So a sub-panel is:
 
-### Typical sub-panel struct
 ```cpp
 struct SourceSubPanel : juce::Component, HasEditor,
-    DAHDSRComponents<SourceSubPanel, Patch::SourceNode>,
-    LFOComponents<SourceSubPanel, Patch::SourceNode>,
-    ModulationComponents<SourceSubPanel, Patch::SourceNode>
-{
-    void populate(int opIndex);
-    void resized() override;
-};
+                        DAHDSRComponents<SourceSubPanel, Patch::SourceNode>,
+                        ModulationComponents<SourceSubPanel, Patch::SourceNode>,
+                        LFOComponents<SourceSubPanel, Patch::SourceNode>,
+                        SupportsClipboard
 ```
 
----
+**A node that gains a mixin on the DSP side should gain the matching template here.** You
+get the whole envelope, LFO or mod-slot control set for free, including the step-sequencer
+editor (`LFOComponents::StepEditor`).
 
-## Panel Activation (click → edit panel)
+## 5. Panels and sub-panels
 
-1. `MouseDown` on panel → check `rectangleFor(idx)` → call `beginEdit(idx)`
-2. Editor: `hideAllSubPanels()` → show correct sub-panel → update SinglePanel title
-3. `KnobHighlight` overlay paints semi-transparent rect over selected control
-4. Sub-panel's `populate(idx)` re-binds all data bindings to the selected operator/node
+Two tiers. The always-visible panels across the body — `SourcePanel`, `MatrixPanel`,
+`MainPanel`, `MixerPanel`, `MacroPanel` — show the headline control for each node. A single
+`singlePanel` at the bottom hosts exactly one sub-panel at a time: `SourceSubPanel`,
+`MatrixSubPanel`, `SelfSubPanel`, `MixerSubPanel`, `MainSubPanel`, `MainPanSubPanel`,
+`FineTuneSubPanel`, `PlayModeSubPanel`, `MacroSubPanel`, `SettingsPanel`.
 
----
+Clicking a control in a top panel selects the corresponding sub-panel — that is what
+`panelSelectGestureFor` and each panel's `beginEdit(args...)` do. Sub-panels carry an
+`index` and a `setSelectedIndex(size_t)`, since one sub-panel serves all six operators or
+all fifteen matrix cells. `hideAllSubPanels()` and `doSinglePanelHamburger()` handle
+switching.
 
-## Layout Helpers (`component-helpers.h`)
+`ls src/ui/` is the index. Also there and easy to miss: `segmented-ratio-editor` (the ratio
+control's own widget), `waveform-display`, `spectrum-analyzer`, `knob-highlight`,
+`ui-constants.h` / `ui-defaults.h`, `six-sines-skin.h`.
 
-```cpp
-positionKnobAndLabel(x, y, knob, label)
-positionPowerKnobAndLabel(x, y, power, knob, label)
-positionPowerKnobSwitchAndLabel(x, y, power, sw, knob, label)
-```
+Layout is `SixSinesEditor::resized()` driven by `ui-constants.h`. Read it rather than a
+diagram.
 
-**Accessibility / keyboard traversal:**
-```cpp
-setTraversalId(component.get(), id);  // sequential int
-setClapParamId(component.get(), paramId);
-```
+## 6. Clipboard
 
-**Naming conventions:**
-- `D` suffix = data binding (`panD` → `PatchContinuous`)
-- `L` suffix = label (`panL`)
-- `A` suffix = adapter/rescaler (`lfoDepDA`)
-- Arrays follow `knobs[numOps]` + `knobsData[numOps]` parallel pattern
+`clipboard.h`. Panels implement `SupportsClipboard` and get copy/paste/reset for an
+envelope, an LFO, a modulation block, or a whole node, typed by `ClipboardType`. The
+templates take any node type, so a new node gets this by declaring the interface —
+`copyEnvelopeTo`, `pasteEnvelopeFrom` and friends.
 
----
+Paste goes through the editor so it produces proper parameter edits, not raw writes.
 
-## Message Types
+## 7. Presets and theming
 
-**UI → Audio (`MainToAudioMsg::Action`):**
-`SET_PARAM`, `BEGIN_EDIT`, `END_EDIT`, `REQUEST_REFRESH`, `EDITOR_ATTACH_DETATCH`, `EDITOR_ZOOM`
+`src/presets/` holds `PresetManager` and `UIThemeManager`; the editor owns one of each plus
+a `PresetDataBinding` behind the preset jog button.
 
-**Audio → UI:**
-`UPDATE_PARAM`, `UPDATE_VU`, `SET_PATCH_NAME`, `DO_PARAM_RESCAN`
+Preset identity is subtler than it looks — a user preset can share a name with a factory
+one, and jogging must stay in the right list and survive a session save. That behaviour is
+pinned by `tests/preset_jog.cpp`; read it before touching preset selection.
 
----
+Theming: `SixSinesSkin`, `applyTheme`, `setThemeFromPreference`, plus a live colour editor
+in a `DocumentWindow` (`openColorEditor`, `refreshColorEditorFromSkin`,
+`commitSessionColorMap`). `factoryThemeSentinel` marks a built-in theme in the stored
+preference.
 
-## Clipboard (`src/ui/clipboard.h`)
+## 8. DAW extra state
 
-Static storage for copy/paste of parameter groups:
-- Envelope set (DAHDSR values)
-- LFO set (all LFO params)
-- Full node (env + LFO + modulation)
+State that belongs to the plugin instance rather than the patch — zoom factor, theme
+choice, MPE settings, smoothing times — lives in DAW extra state.
+`scheduleDawExtraStatePush`, `applyDawExtraState` and `dawExtraStateRefreshListeners`
+manage it, and `pushAudioDawState` sends the audio-relevant subset
+(`SET_AUDIO_DAW_STATE`) to the engine.
 
-Used via `SupportsClipboard` mixin on sub-panels.
+Register a `dawExtraStateRefreshListener` if a widget needs to re-read after a session
+load.
 
----
+## 9. Adding a control
 
-## Theme
+1. Add the parameter in `src/synth/patch.h` with a permanent id and a version tag — see
+   `six-sines-dsp` §4.
+2. Declare a `std::unique_ptr<Widget>` and a matching `std::unique_ptr<PatchContinuous>` (or
+   `PatchDiscrete`) as members of the panel.
+3. `createComponent(editor, *this, patch.node.param, widget, widgetData, args...)` in the
+   constructor.
+4. Position it in `resized()`.
+5. If the parameter affects modulation routing, add its id to `modRoutingParamIds` so
+   `recomputeMacroUsage()` runs on automation echo.
 
-- Default: SST JUCEGUI dark theme via `LookAndFeelManager`
-- Light skin: `defaultsProvider->getUserDefaultValue(Defaults::useLightSkin, false)`
-- Components that need theme-aware painting check this flag directly
-- `KnobHighlight` and `MatrixPanel::paint()` adjust colors per theme
+Everything else — tooltips, begin/end edit, clap id, rebuild registration — comes from
+`createComponent`.
 
----
+## 10. Sharp edges
 
-## Common Tasks
-
-**Add a new knob to an existing sub-panel:**
-1. Declare `std::unique_ptr<jcmp::Knob> myKnob` and `std::unique_ptr<PatchContinuous> myKnobD` in the struct
-2. Call `createComponent(editor, *this, patch.myParam, myKnob, myKnobD)` in `populate()`
-3. Position it in `resized()`
-4. If parameter needs a label: add `std::unique_ptr<jcmp::Label> myKnobL`, set text in `populate()`
-
-**Add a new discrete control (enum/bool):**
-Same as above but use `PatchDiscrete` and `jcmp::MenuButton` or `jcmp::ToggleButton`.
-
-**Add a new sub-panel:**
-1. Create `my-sub-panel.h/cpp` following existing patterns
-2. Declare `std::unique_ptr<MySubPanel> mySubPanel` in `SixSinesEditor`
-3. Construct and `addChildComponent()` in editor constructor
-4. Call `mySubPanel->setVisible(true)` in appropriate `beginEdit()` handler
-5. Add to `hideAllSubPanels()`
+- **A missing parameter id terminates at construction.** If the editor dies on launch after
+  you added a control, you did not push the parameter in `Patch::params()`.
+- **`UPDATE_PARAM` must not dirty the patch.** It is the host's own value coming back;
+  `setAndSendParamValue(..., notifyAudio=false)` exists for exactly this.
+- **Do not read `Synth::patch` from the UI.** Only `patchMainRef`.
+- **`rebuildFromPatchMain` only reaches widgets in `componentByID`** — hand-built controls
+  that skipped `createComponent` will not refresh after a preset load.
+- Sub-panels are shared across indices; anything cached in one must be reset in
+  `setSelectedIndex`.

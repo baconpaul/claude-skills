@@ -1,234 +1,325 @@
 ---
 name: six-sines-dsp
-description: Reference for the Six Sines synthesizer DSP and synth engine (src/dsp/, src/synth/). Covers signal flow, data structures, modulation routing, voice lifecycle, and parameter types. Use before making DSP or synth engine changes.
+description: Reference for the Six Sines synthesizer DSP and synth engine (src/dsp/, src/synth/). Covers the node model and its patch/DSP mirroring, parameter IDs and streaming versions, signal flow, extended source modes, modulation routing, voice lifecycle, the patch/patchMain threading model, and the test suite.
 user-invocable: true
 trigger: |
-  Use when the user wants to modify DSP code, synth engine behaviour, operators, modulation routing,
-  envelopes, LFOs, voice management, FM/RM modes, or any code in src/dsp/ or src/synth/.
+  Use when modifying DSP code, synth engine behaviour, operators, modulation routing,
+  envelopes, LFOs, voice management, extended source modes, the output signal path,
+  or any code in src/dsp/ or src/synth/.
 ---
 
-# Six Sines DSP & Synth Engine Reference
+# Six Sines DSP and Synth Engine
 
-**Project root:** `/Users/paul/dev/music/sidequests/six-sines`
-**Build dir:** `cmake-build-debug/` (CMake + Ninja, C++20)
-**Build command:** `cmake --build cmake-build-debug --target six-sines_all --parallel`
-**No automated tests** — manual/functional testing only.
+**Repo:** `baconpaul/six-sines`. Paths are relative to the repo root. C++20, CLAP-first.
+`$B` is your CMake configure directory.
 
-## Architecture in One Paragraph
-
-Six Sines is a 6-operator FM synthesizer. The CLAP plugin owns a `Synth` which manages up to 64 `Voice`s. Each `Voice` contains 6 `OpSource` oscillators, 15 `MatrixNodeFrom` connections (all unique source→target operator pairs where source < target), 6 `MatrixNodeSelf` self-feedback nodes, 6 `MixerNode`s, and one `OutputNode`. Each block of 8 samples, operators process in order 0→5: accumulate modulation from lower-indexed operators, render the waveform, mix into stereo output. The engine runs at an oversampled rate (2.5–5× host rate) and downsamples via libsamplerate.
-
----
-
-## Key Constants (`src/configuration.h`)
-
-| Constant | Value | Purpose |
-|----------|-------|---------|
-| `blockSize` | 8 | Audio processing block size |
-| `numOps` | 6 | Operator count |
-| `matrixSize` | 15 | Unique op→op connections (6×5/2) |
-| `numMacros` | 6 | Global macro controls |
-| `maxVoices` | 64 | Maximum polyphony |
-| `numModsPer` | 3 | Modulation slots per node |
-
-Fixed-point scales: `fb_scale = 1<<24` (feedback), `phase_scale = 1<<27` (phase input). Phase accumulator is 26-bit fixed-point (12 fractional + 12 position + 2 quadrant bits).
-
----
-
-## File Map
-
-```
-src/dsp/
-├── sintable.h/cpp     — Wavetable (21 waveforms, cubic Hermite interp, SIMD-aligned)
-├── op_source.h        — OpSource: single oscillator with FM/RM/feedback
-├── matrix_node.h      — MatrixNodeFrom, MatrixNodeSelf, MixerNode, OutputNode, etc.
-└── node_support.h     — EnvelopeSupport<T>, LFOSupport<P,T,S>, ModulationSupport<B,N> templates
-
-src/synth/
-├── patch.h/cpp        — All parameter definitions; source of truth for param structure
-├── voice.h/cpp        — Voice: 6 ops + 15 matrix nodes + output, renderBlock()
-├── mono_values.h      — MonoValues: global MIDI/CC/macro/tuning state
-├── voice_values.h     — VoiceValues: per-voice pitch/velocity/gating/MPE/unison state
-├── mod_matrix.h/cpp   — ModMatrixConfig: source enumeration, source→pointer binding
-├── matrix_index.h     — Static lookup: positionForSourceTarget(src,tgt) → array index
-├── synth.h/cpp        — Synth: owns voices + voice manager, processes MIDI, drives graph
-└── sr_provider.h      — SRProvider: sample rate abstraction
+```bash
+cmake --build $B --target six-sines_standalone --parallel   # default for verifying a change
+cmake --build $B --target six-sines-test && $B/six-sines-test
+cmake --build $B --target six-sines-perf                    # timing harness, separate
 ```
 
----
+**Build the standalone, not `six-sines_all`, unless asked.** `six-sines_all` overwrites the
+installed AUv2/CLAP/VST3 bundles, which disrupts a DAW session running the plugin live.
+The repo's own `CLAUDE.md` says this too.
 
-## DSP Signal Flow (per `Voice::renderBlock()`)
-
-```
-1. KEY PITCH
-   - MIDI note → Hz (MTS microtuning if available)
-   - Pitch bend (bipolar, separate up/down ranges)
-   - Portamento (linear interpolation toward target)
-   - MPE tuning + note expression + fine-tune mod
-
-2. FOR EACH OPERATOR i = 0..5:
-   a. Zero inputs: phaseInput[], feedbackLevel[], rmLevel[] (→1.0), fmAmount[]
-   b. Apply MatrixNodeFrom[positionForSourceTarget(j,i)] for all j < i
-      → modifies phaseInput, rmLevel, feedbackLevel, or fmAmount
-   c. Apply MatrixNodeSelf[i] → modifies feedbackLevel
-   d. OpSource[i].renderBlock():
-      - ratio = base_ratio + env_mod + lfo_mod + direct_mod
-      - dPhase = freq * ratio * (1<<26) / sampleRate
-      - phase += dPhase + feedbackLevel * fbVal (fixed-point)
-      - lookup waveform via cubic Hermite interpolation in SinTable
-      - apply rmLevel (ring mod) and fmAmount (FM offset in Hz)
-   e. MixerNode[i].renderBlock():
-      - Apply envelope/LFO-modulated level and pan → stereo output
-
-3. OUTPUT NODE
-   - Mix all 6 operator outputs
-   - Apply macro/env/LFO modulation to master level, pan, fine-tune
-   - Velocity sensitivity, DC blocker (if RM active), final pan law
-```
+Companion skill: `six-sines-ui` for `src/ui/`.
 
 ---
 
-## Modulation Routing
+## 1. The shape of it
 
-### Matrix Index (`src/synth/matrix_index.h`)
-15 unique source→target pairs where source < target:
-```
-positionForSourceTarget(src, tgt)  // → 0..14
-sourceTable[i], targetTable[i]     // reverse lookup
-```
-Operators always render 0→5, guaranteeing sources are ready before targets.
+A 6-operator FM/PM synth. The CLAP plugin owns a `Synth`, which owns a fixed
+`std::array<Voice, maxVoices>` and a voice manager. Each `Voice` holds 6 `OpSource`
+oscillators, `matrixSize` (15) cross-operator nodes, 6 self-feedback nodes, 6 mixer nodes,
+6 macro nodes and one output node.
 
-### MatrixNodeFrom Modes
-| Mode | Name | Formula |
-|------|------|---------|
-| 0 | Phase input | `phaseInput += depth * source * (1<<27)` |
-| 1 | Ring mod | `rmLevel *= 1 + depth * (source - 1)` (3 scaling variants) |
-| 2 | Linear FM | `fmAmount += depth * source * overdrive` (in Hz) |
-| 3 | Exponential FM | `fmAmount += 2^(depth*source*overdrive) - 1` |
+Operators render in index order 0→5 every 8-sample block, so a lower-indexed operator is
+always finished before anything reads it as a source. That ordering is why the matrix is
+strictly lower-triangular: 15 connections, one for each `src < tgt` pair.
 
-Ring mod scale variants: direct (source-1), absolute (|source|-1), bipolar (0.5*(source+1)-1).
+The engine runs oversampled (2.5× to 5× host rate, selectable) and downsamples through
+libsamplerate or a Lanczos resampler.
 
-### Modulation Sources (`ModMatrixConfig::Source`)
-- **Voice-level**: VELOCITY, RELEASE_VELOCITY, POLY_AT, GATED, RELEASED, KEYTRACK_FROM_60
-- **Global**: CHANNEL_AT, PITCH_BEND, MIDICC_0..127 (128 CCs), MACRO_0..5
-- **MPE**: MPE_PRESSURE, MPE_TIMBRE, MPE_PITCHBEND
-- **Random**: RANDOM_01, RANDOM_PM1, RANDOM_NORM, RANDOM_HALFNORM
-- **Internal**: INTERNAL_LFO, INTERNAL_ENV
+## 2. Constants
 
-### `ModulationSupport<Bundle, Node>` Template
-Each node has `numModsPer=3` slots. Each slot holds:
-- `sourcePointers[i]` → pointer to live source float
-- `depthPointers[i]` → pointer to depth parameter float
-- `priorModulation[i]` → change detection cache
+`src/configuration.h` — short, read it. `blockSize` 8, `numOps` 6, `matrixSize` 15,
+`numMacros` 6, `maxVoices` 64, `numModsPer` 3, `numSeqSteps` 16.
 
----
+It also defines the streamed enums for the output signal path (`SaturationType`,
+`LowpassMode`, `BitRateMode`, `BitDepthMode`, `HighpassMode`), the oversampling choice
+(`SampleRateStrategy`) and the resampler choice (`ResamplerEngine`). **These values stream**
+— append, never reorder.
 
-## Node Support Templates (`src/dsp/node_support.h`)
+## 3. The node model
 
-### `EnvelopeSupport<T>`
-DAHDSR (Delay-Attack-Hold-Decay-Sustain-Release) from `sst-basic-blocks`.
-- Shaped curves: attack/decay/release each have a shape parameter (-1..1)
-- **Trigger modes**: NEW_GATE, NEW_VOICE, KEY_PRESS, PATCH_DEFAULT, ON_RELEASE
-- `envIsOneShot`: envelope doesn't sustain; `envIsMult`: multiply vs add to parameter
-- `minAttack` floor prevents clicks on fast retriggering
+This is the organizing idea of the whole codebase, and the thing to understand first.
 
-### `LFOSupport<Parent, T, needsSmoothing>`
-SimpleLFO from `sst-basic-blocks`.
-- Shapes: Sine, Ramp, Sawtooth, Triangle, Pulse, Noise, S&H
-- `tempoSync` mode: rate expressed as note divisions
-- `lfoIsEnveloped`: multiply LFO output by envelope value
-- `needsSmoothing`: OnePoleLag applied for discontinuous shapes (Noise, S&H)
-- Rate range: -7..+11 (encoded 0..1 in patch)
+**Every node exists twice**: once as parameters in `Patch` (`src/synth/patch.h`) and once as
+DSP state (`src/dsp/`). The DSP side binds `const float &` references to the patch side at
+construction, so rendering never looks anything up.
 
----
+| Patch node (`patch.h`) | DSP node | Role |
+|---|---|---|
+| `SourceNode` | `OpSource` (`op_source.h`) | One oscillator |
+| `SelfNode` | `MatrixNodeSelf` (`matrix_node.h`) | Self-feedback for one operator |
+| `MatrixNode` | `MatrixNodeFrom` | One src→tgt connection |
+| `MixerNode` | `MixerNode` | Per-operator level and pan into the bus |
+| `MacroNode` | `MacroVoiceNode` (`macro_node.h`) | Per-voice macro with its own env and LFO |
+| `OutputNode` | `OutputNode` | Master level, pan, tuning, signal path |
+| `FineTuneNode`, `MainPanNode` | same names | `ModulationOnlyNode` subclasses hung off output |
 
-## Parameter Types
+### The three mixins
 
-| Type | Range | Usage |
-|------|-------|-------|
-| Ratio | -5..+5 (octaves, 2^x scale) | Operator frequency ratio |
-| Ratio fine | -200..+200 cents | Fine-tune per operator |
-| Envelope time | 0..1 (→ 0..25s exponential) | D/A/H/D/R |
-| Sustain | 0..1 | Sustain level |
-| LFO rate | 0..1 (→ -7..+11) | LFO frequency |
-| Depth | -1..+1 | Modulation depth (all mod slots) |
-| Feedback | 0..1 | Self-feedback level |
-| Level | 0..1 | Mixer/output level |
+Patch nodes compose from `DAHDSRMixin`, `LFOMixin` and `ModulationMixin`. The DSP nodes
+mirror that with three templates in `src/dsp/node_support.h`:
 
-**Feedback soft-clipping** (prevents hard clips):
 ```cpp
-fb * (1 - sign_bit * (1 - fb))
+template <typename T> struct EnvelopeSupport;                              // DAHDSR
+template <typename Parent, typename T, bool needsSmoothing> struct LFOSupport;
+template <typename Bundle, typename Node> struct ModulationSupport;
 ```
 
----
+So `OpSource` is:
 
-## Voice Lifecycle
-
-```
-Synth::noteOn()
-  → VoiceManager allocates Voice
-  → Voice::attack()
-      1. Velocity lag: 10ms smoothing
-      2. Init all nodes (OutputNode, MixerNode[6], MatrixNodeSelf[6], MatrixNodeFrom[15])
-      3. Bind modulation sources from patch → sourcePointers[]
-      4. envAttack() + lfoAttack() on all nodes
-      5. gated = true
-
-Voice::renderBlock() called every 8 samples
-
-Synth::noteOff()
-  → gated = false (triggers ON_RELEASE envelopes)
-  → voice->fadeBlocks = 32 (linear 32-block fade-out to prevent clicks)
-
-Voice::cleanup() — zeroes outputs, marks voice available
+```cpp
+struct alignas(16) OpSource : EnvelopeSupport<Patch::SourceNode>,
+                              LFOSupport<OpSource, Patch::SourceNode, false>,
+                              ModulationSupport<Patch::SourceNode, OpSource>
 ```
 
-**Retrigger** (`retriggerAllEnvelopesForKeyPress()`):
-- Respects each envelope's trigger mode
-- Restarts from current value (no click)
-- Applies `minAttack` floor if `monoValues.attackFloorOnRetrig` is set
+**Adding a node type means writing both halves and picking the mixins.** Adding a parameter
+to an existing node means adding it in `patch.h`, binding a reference in the DSP node's
+constructor, and using it in `renderBlock()`.
 
----
+## 4. Parameters, IDs and streaming versions
 
-## MonoValues (`src/synth/mono_values.h`)
+Every parameter is a `Param` with `ParamMetaData` (see the `sst-param-metadata` skill for
+the builder methods). `patch.h` is ~2000 lines and is the source of truth for what exists.
 
-Global state shared across all voices:
-- `pitchBend` (-1..1), `channelAT` (aftertouch)
-- `midiCC[128]` + `midiCCFloat[128]` — raw + normalized CC values
-- `macroPtr[6]` — pointers to 6 macro parameters in patchCopy
-- `tuningProvider` (EqualTuningProvider, or MTS-ESP)
-- `twoToTheX` (fast 2^x table), `rng` (random source)
-- `sr` (SRProvider: sample rate, oversampling factor)
+**Parameter IDs are permanent.** Each node type declares `idBase` and `idStride`:
 
-## VoiceValues (`src/synth/voice_values.h`)
+```cpp
+struct SourceNode : ... { static constexpr uint32_t idBase{1500}, idStride{250}; ... };
+```
 
-Per-voice state:
-- `key`, `velocity`, `releaseVelocity`, `polyAt`
-- `mpeBendInSemis`, `mpeTimbre`, `mpePressure`
-- `uniRatioMul`, `uniPanShift`, `uniIndex`, `uniCount` — unison spread
-- `portaDiff`, `dPorta`, `portaFrac` — portamento interpolation state
-- `phaseRandom`, `rephaseOnRetrigger` — phase randomization modes
+and every parameter takes `.withID(id(n, idx))`. Hosts store these IDs in automation lanes,
+so **changing one silently breaks every saved project**. Add new parameters at unused
+offsets within the node's stride; never renumber.
 
----
+**Every parameter also carries a version tag.** `Patch` declares a ladder of them —
+`version_110`, `version_120a` through `version_120h`, `version_130a` — each with a comment
+naming the feature it introduced (step sequencer, extended source mode, super macros,
+resonant sweeps, output signal-path stages, pink noise, LFO song-position run mode,
+phase-map read-phase offset). A parameter added later is built with
+`floatMd(version_120d)` rather than the default.
 
-## Waveforms (`SinTable`)
+That tag is what lets an old patch load: a parameter whose version postdates the file gets
+its default instead of a garbage read. **When you add a parameter, add a version constant
+for the feature and tag the parameter with it.** Bump `patchVersion` alongside.
 
-21 waveforms indexed 0..20:
-- **Basic**: SIN, SIN_FIFTH, TRIANGLE, SAWISH, SQUARISH, SIN_OF_CUBED
-- **Transposed (TX)**: TX2, TX3, TX4, TX5, TX6, TX7, TX8 (frequency-shifted harmonics)
-- **Spiky TX**: SPIKY_TX2, SPIKY_TX4, SPIKY_TX6, SPIKY_TX8 (windowed)
-- **Windows**: HANN, BLACKMAN_HARRIS, HALF_BLACKMAN_HARRIS, TUKEY
+`structure.cpp` in the tests pins the `version_110` parameter order — if it fails, you
+moved something that streams.
 
-Lookup via cubic Hermite interpolation using `quadrantTable` + `dQuadrantTable`. SIMD path via `simdFullQuad`.
+## 5. Signal flow
 
----
+`Voice::renderBlock()` in `src/synth/voice.cpp`, per 8-sample block:
 
-## Common Patterns
+1. **Advance expression lags.** MPE bend / timbre / pressure and note-expression tuning and
+   pan all go through lags. On the first block after attack they *snap*; afterwards they
+   smooth. `firstBlockAfterAttack` exists because the voice manager pushes initial MPE
+   setter values *after* the voice is created but before its first render — smoothing from
+   zero would glide every note in from the wrong pitch.
+2. **Refresh unison scalars** from the smoothed mono values, so unison spread and pan track
+   automation mid-note.
+3. **Compute pitch**: base key → MTS-ESP retuning (interpolated across the two straddled
+   semitones when MPE is active, so bend follows the local scale slope) → pitch bend →
+   portamento → note expression → fine tune and octave transpose.
+4. **Macros**: each `MacroVoiceNode` either runs its own env/LFO (power on) or passes the
+   mono macro value through.
+5. **Per operator 0→5**: skip if inactive; zero inputs; set base frequency; apply every
+   `MatrixNodeFrom` where this operator is the target; apply self-feedback; render the
+   oscillator; render its mixer node.
+6. **Output node**: accumulate the mixer outputs that route to main, apply env, LFO, level,
+   velocity sensitivity, pan.
+7. **Fade** if the voice is releasing (`fadeOverBlocks` = 32, linear, avoids clicks).
 
-**Adding a new modulation target**: Add to target enum in `mod_matrix.h`, handle in the relevant node's `applyModulation()`, add display string for UI.
+### Inside an operator
 
-**Adding a new waveform**: Add entry to `SinTable::Waveforms` enum, populate `quadrantTable[new_wf]` in `sintable.cpp`, add name string for UI.
+`OpSource` holds per-block input arrays that the matrix nodes write into:
+`phaseInput[]`, `feedbackLevel[]`, `rmLevel[]`, `fmAmount[]` (in Hz). Phase is a `uint32_t`
+accumulator advanced by `dPhase`; the waveform comes from `SinTable` by cubic Hermite
+interpolation.
 
-**Adding a new matrix mode**: Add case to `MatrixNodeFrom::renderBlock()` mode switch, add UI string/enum.
+`MatrixNodeFrom` writes into exactly one of those four depending on its mode — phase
+modulation, ring modulation, linear FM or exponential FM.
 
-**Operator rendering order is fixed (0→5)** — any change to routing that requires cycles is architecturally unsupported.
+## 6. Extended source modes
+
+`SourceNode::ExtendedMode` turns an operator into something other than a plain oscillator:
+
+| Mode | What it does |
+|---|---|
+| `NONE` | Plain oscillator |
+| `PHASE_REMAP` | CZ-style phase distortion: read `wav(map(phase))` instead of `wav(phase)`. Shapes in `PhaseMapShape`; implementations in `dsp/remap_functions.h`. `phaseMapReadPhase` rotates the read point, so you can read a cosine through the same map. |
+| `RESONANT_SWEEP` | CZ-style resonant sweep — a windowed high-frequency sine. Windows in `ResonantSweepWindow`, implemented in `dsp/resonant_window.h`. `ResonantSweepFrequencyDepth` picks the multiplier. |
+| `NOISE` | Noise injection via `dsp/noise_helper.h`. `NoiseType` is white / pink / tilt / chip LFSR; `NoiseMode` decides whether it adds to phase, adds to signal, mixes, or multiplies. |
+
+Two things in `NoiseHelper` are load-bearing rather than cosmetic:
+
+- The LFSR shift clock is **capped at 20 kHz**. Without the cap, modulating N high drives
+  the shift frequency into the gigahertz and the per-sample shift loop hangs the audio
+  thread. Do not remove it.
+- `noisePhaseScale` (0.33) attenuates noise in `ADD_TO_PHASE`, because a full cycle of
+  phase jitter is unusable.
+
+### Latch-at-attack
+
+**Mode enums are cached at note attack and do not change mid-note.** `OpSource::cacheEnums()`
+populates `waveFormCachedAtAttack`, `extendedModeCachedAtAttack`, `noiseTypeCachedAtAttack`
+and friends in `reset()`; `renderBlock()` and the inner-loop dispatcher read those typed
+members rather than rounding a float every block.
+
+So a mode change takes effect on the next retrigger, not immediately. That is deliberate —
+it is both a performance win and what keeps the heavy per-mode state coherent. If you add a
+mode-shaped parameter, cache it the same way.
+
+### Feedback dispatch
+
+`hasActiveFeedback` is set per block by `MatrixNodeSelf::applyBlock`. When it is false the
+inner loop instantiates a no-feedback template that skips the feedback math *and* the
+history shift, removing a per-sample backward dependency and letting the compiler reorder
+much more aggressively. Keep that split intact when touching the inner loop; the perf
+harness has a "no self-FB (SIMD baseline)" scenario to measure it.
+
+## 7. Modulation
+
+`ModMatrixConfig` (`src/synth/mod_matrix.h`) enumerates sources with **streamed IDs** laid
+out in deliberately gapped ranges:
+
+```
+CHANNEL_AT 100, PITCH_BEND 101
+MIDICC_0   200      (126 gap after)
+MACRO_0    400, MACRO_MOD_0 410   (numMacros gap after each)
+voiceLevel 5000 + { VELOCITY, RELEASE_VELOCITY, POLY_AT, GATED, RELEASED, UNISON_VAL,
+                    KEYTRACK_FROM_60, MPE_*, RANDOM_*, INTERNAL_LFO, INTERNAL_ENV }
+```
+
+The gaps exist so a new source in a family does not collide. Add inside the family's gap;
+never renumber.
+
+Each node has `numModsPer` (3) slots, each a `(modsource, moddepth)` parameter pair.
+`ModulationSupport` resolves a source id to a live `const float *` at `bindModulation()`
+time and caches the prior value for change detection.
+
+## 8. Envelopes and LFOs
+
+`EnvelopeSupport` wraps a DAHDSR from `sst-basic-blocks` with per-stage shape parameters
+and a `TriggerMode`: `NEW_GATE`, `NEW_VOICE`, `KEY_PRESS`, `PATCH_DEFAULT`, `ON_RELEASE`.
+`Voice::retriggerAllEnvelopesForKeyPress()` and `...ForReGate()` respect each node's mode,
+and restart from the current value so retriggering does not click.
+
+`LFOSupport` carries **two** modulators: a `SimpleLFO` (Sine, Ramp, Saw, Triangle, Pulse,
+Noise, S&H) and a `StepLFO` with `numSeqSteps` steps, selected by the `Step` shape. The
+step sequencer has its own storage, transport and cycle mode.
+
+`LfoRunMode` decides phase origin: `VOICE_TRIGGER`, `SONGPOS` (locked to host transport),
+`RANDOM_PHASE`, `RANDOM_PHASE_UNISON` (random but coherent across a unison stack — see
+`tests/lfo_unison_random.cpp`).
+
+`needsSmoothing` on the `LFOSupport` template applies a one-pole lag for the discontinuous
+shapes. `OpSource` instantiates it `false`; audio-rate phase modulation wants the steps.
+
+## 9. Threading: patch and patchMain
+
+`Synth` owns **two** patches:
+
+```cpp
+Patch patch;      // audio-thread working copy
+Patch patchMain;  // main-thread source of truth
+```
+
+The editor binds a `Patch &` to `patchMain` and never owns a copy. Every host-facing
+main-thread call — `stateSave`, `stateLoad`, `paramsValue`, `paramsInfo`,
+`paramsValueToText`, and `paramsFlush` when inactive — reads `patchMain`. **The CLAP
+adapter must never read `patch`.** This is what removes the old stateSave quiesce and
+spin-wait; see the `patch-to-main` skill for the invariants and the migration.
+
+Two lock-free ring buffers connect them:
+
+- `mainToAudio` — `SET_PARAM`, `SET_PARAM_WITHOUT_NOTIFYING`, `BEGIN_EDIT` / `END_EDIT`,
+  `STOP_AUDIO` / `START_AUDIO`, `SEND_POST_LOAD`, `PANIC_STOP_VOICES`,
+  `SET_AUDIO_DAW_STATE`, `REQUEST_NON_PATCH_STATE`.
+- `audioToMain` — `UPDATE_PARAM` (host-automation echo, keeps `patchMain` current and moves
+  the knob), plus UI-only telemetry: `UPDATE_VU`, `UPDATE_VOICE_COUNT`, `UPDATE_CPU_USAGE`,
+  `SEND_SAMPLE_RATE`, `MTS_POINTER`.
+
+`handleAudioToMainMessage(Patch &dest, const AudioToMainMsg &)` is **static** — it only
+touches `dest` — so the editor, which has no `Synth` handle, can call it, and
+`drainAudioToMainInto` shares it. `sendEntirePatchToAudio` is static for the same reason.
+
+`uiForceRebuild` is bumped on an out-of-band write to `patchMain` (host stateLoad, preset
+load, inactive paramsFlush) so an open editor rebuilds every widget on its next idle.
+Patch name, author, dirty flag and macro names are **main-thread-only** and do not travel
+through the queue.
+
+`snapAllParams()` collapses every lagged parameter to its settled value without
+allocating — used by tests and before streaming a snapshot.
+
+`AudioDawState` (MPE dialect, smoothing times) is engine-session state, not patch state; it
+travels by value in `SET_AUDIO_DAW_STATE`.
+
+## 10. Output signal path
+
+`OutputNode` ends in a chain of optional stages, all streamed enums from
+`configuration.h`: saturation (`SAT_NONE` / `SAT_SOFT` / `SAT_OJD`), a fixed-frequency
+lowpass, ZOH bit-rate reduction, bit-depth reduction, and a highpass. These have golden
+tests in `tests/output_stage_dsp.cpp` — if you touch the saturators or the ZOH
+downsampler, expect exact-value failures and regenerate deliberately.
+
+## 11. Tests
+
+`ls tests/` for the set; `tests/CMakeLists.txt` is an explicit source list, so add new
+files there. What each guards:
+
+| File | Guards |
+|---|---|
+| `structure.cpp` | The `version_110` parameter order. Fails if you moved something that streams. |
+| `patch_sync.cpp` | The whole patch/patchMain contract — UI edit reaching audio, automation draining back, `paramsFlushMainThread`, DAW state round-trip, clap cookies. **Read this before changing anything in §9.** |
+| `output_stage_dsp.cpp` | Golden values for the saturators and ZOH downsampler |
+| `mpe_smoothing.cpp` | Attack snap vs mid-note smoothing, mod-source pointer rebinding |
+| `factory_patches.cpp` | Every factory patch still loads |
+| `preset_jog.cpp` | Preset identity and jog order — user/factory name clashes, session restore |
+| `lfo_unison_random.cpp` | Unison-coherent random LFO phase |
+| `phase_map_read_phase.cpp` | Phase-map read-phase streaming and rotation |
+| `perf_scenarios.cpp` | The perf harness — voice counts, each extended mode, the no-feedback SIMD baseline |
+
+## 12. Common changes
+
+**New parameter on an existing node:** add to `patch.h` at an unused offset in that node's
+stride, tag it with a version constant, bind a `const float &` in the DSP node's
+constructor, use it in `renderBlock()`. Bump `patchVersion`.
+
+**New modulation source:** add to `ModMatrixConfig::Source` inside the right family gap,
+register it in `mod_matrix.cpp`, resolve it in `ModulationSupport::bindModulation`.
+
+**New waveform:** append to `SinTable::WaveForm` *before* `AUDIO_IN`, which must stay last
+before `NUM_WAVEFORMS`; populate `quadrantTable` in `sintable.cpp`; add the UI name.
+Waveform values stream as integers, so inserting in the middle changes the sound of every
+saved patch.
+
+**New extended mode:** add to `ExtendedMode`, cache it in `cacheEnums()`, dispatch in the
+inner loop, and add a perf scenario.
+
+**New matrix mode:** add the case in `MatrixNodeFrom::applyBlock`, and the UI string.
+
+## 13. Sharp edges
+
+- **Parameter IDs and streamed enum values are permanent.** Append; never reorder.
+- **Mode enums latch at attack.** A mid-note change is invisible until retrigger, by design.
+- **The CLAP adapter must never read `patch`.** Only `patchMain`.
+- **The LFSR shift cap is a hang fix**, not a taste decision.
+- **`firstBlockAfterAttack` snapping is load-bearing** — removing it glides every note in
+  from the wrong pitch under MPE.
+- The engine is oversampled: sample-rate-dependent constants must go through `SRProvider`,
+  not the host rate.

@@ -20,6 +20,11 @@ Two modes, one code path, controlled by an environment variable:
 
 The env var name is derived from the project: e.g. for project `MyDSP`, use `MYDSP_GOLDEN`. The user will tell you the project name or preferred env var name.
 
+A note on scope: these tests pin *exact* numeric output, so they fail on any intentional
+DSP change as well as every unintentional one. That is the point — but it means a golden
+test is only worth adding where the numbers are supposed to be stable. Do not put one on
+something you expect to keep tuning.
+
 ## Pattern Elements
 
 ### 1. Constants (at file scope)
@@ -204,8 +209,12 @@ cmake --build build
 
 ## Reference implementation
 
-The canonical example of this pattern is in `sst/OB-Xf`:
-- `src/tests/osc.cpp` — golden tests for SawOsc, TriangleOsc, PulseOsc
-- `src/tests/filt.cpp` — golden tests for 2-pole and 4-pole filters
-- Env var: `OBXF_PRINT_GOLDEN`
-- Warmup: 100 samples, Record: 50 samples, Tolerance: 1e-5
+The canonical example is `surge-synthesizer/OB-Xf`, under `src/tests/` — `osc.cpp` for
+oscillators, `filt.cpp` for filters, `env.cpp` for envelopes. Env var
+`OBXF_PRINT_GOLDEN`; 50 samples recorded at 1e-5 tolerance.
+
+Note that `env.cpp` uses a warmup of 0 with a comment saying why: an envelope starts from
+silence, so there is no state to settle. **Pick the warmup from what the component
+actually does**, and leave a comment when it is not the usual 100 — a warmup that is
+wrong in either direction produces a test that passes while measuring nothing
+interesting.
